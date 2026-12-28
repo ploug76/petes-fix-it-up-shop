@@ -1,0 +1,39 @@
+Credit Report
+Date: March 15, 2026
+Prepared for:
+ALEX SAMPLE
+Credit Accounts
+NORTHWIND CARD
+PO BOX 1000, SAMPLE CITY, ST 00000 | (555) 010-0100 Date Reported: 03/01/2026 | Balance: $4,200
+Account Number: *4412 | Owner: Individual Account Credit Limit: $2,500 | High Credit: $3,000
+Loan/Account Type: Credit Card | Status: Charge Off
+Date Opened: 04/02/2018 Date of 1st Delinquency: 06/01/2024 Terms Frequency: Monthly
+Date of Last Activity: 08/12/2024 Date Major Delinquency 1st Reported: 09/15/2023 Months Reviewed: 24
+Scheduled Payment Amount: $0 Amount Past Due: $5,000 Deferred Payment Start Date:
+Actual Payment Amount: Charge Off Amount: $3,100 Balloon Payment Amount:
+Date of Last Payment: 08/12/2024 Date Closed: 09/15/2023 Balloon Payment Date:
+Term Duration: Activity Designator: Closed Narrative Code(s): 067
+Payment History
+Year          Jan   Feb   Mar   Apr   May   Jun   Jul   Aug   Sep   Oct   Nov   Dec
+2024                                        60    90    CO
+2023                                                    CO    CO
+2022                                                                OK    30    60
+Paid on Time 30 30 Days Past Due
+Narrative Code Narrative Code Description
+067 Charged Off Account
+SAMPLE COLLECT LLC
+PO BOX 2000, SAMPLE CITY, ST 00000 | (555) 010-0200 Date Reported: 03/01/2026 | Balance: $4,500
+Account Number: *7781 | Owner: Individual Account Credit Limit: | High Credit: $4,500
+Loan/Account Type: Debt Buyer Account | Status: Collection Original Creditor: NORTHWIND CARD
+Date Opened: 01/10/2025 Date of 1st Delinquency: 01/10/2025 Terms Frequency:
+Date of Last Activity: 02/01/2026 Date Major Delinquency 1st Reported: 01/10/2025 Months Reviewed: 12
+Scheduled Payment Amount: Amount Past Due: $4,500 Deferred Payment Start Date:
+Actual Payment Amount: Charge Off Amount: Balloon Payment Amount:
+Date of Last Payment: Date Closed: Balloon Payment Date:
+Payment History
+Year          Jan   Feb   Mar   Apr   May   Jun   Jul   Aug   Sep   Oct   Nov   Dec
+2025                C     C     C     C     C     C     C     C     C     C     C
+Paid on Time 30 30 Days Past Due
+Inquiries
+Company Information Inquiry Type Inquiry Date(s)
+SAMPLE AUTO MALL Hard 02/01/2023

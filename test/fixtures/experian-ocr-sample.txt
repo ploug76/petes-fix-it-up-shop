@@ -1,0 +1,35 @@
+Experian https://usa.experian.com/mfe/credit/printable-report/experian/now
+Prepared For ALEX SAMPLE Date generated: Mar 15, 2026
+Open accounts
+Account name NORTHWIND CARD Balance $3,100
+Account number XXXX4412 Balance updated Mar 01, 2026
+Original creditor - Credit limit $2,500
+Account type Credit card Monthly payment $0
+Date opened Apr 02, 2018 Highest balance $3,000
+Open/closed Closed Terms -
+Status Account charged off. Responsibility Individual
+Status updated Sep 2023
+Payment history
+Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec
+2023 90 CO CO CO CO CO CO CO CO CO
+2022 OK 30 60
+Collection accounts
+Original creditor: NORTHWIND CARD
+Account name SAMPLE COLLECT LLC Balance $4,500
+Account number XX7781 Balance updated Mar 01, 2026
+Original creditor NORTHWIND CARD Original balance $4,200
+Account type Debt Buyer Past due amount $4,500
+Date opened Jan 10, 2025 Terms 1 Month
+Status Collection account. Responsibility Individual
+Payment history
+Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec
+2025 ND C C C C C C C C C C C
+Inquiries
+SAMPLE AUTO MALL
+Inquired on Feb 01, 2023
+This inquiry is scheduled to continue on
+record until Feb 2025
+Public records
+Bankruptcy chapter 7-
+discharged
+Filed on May 09, 2018

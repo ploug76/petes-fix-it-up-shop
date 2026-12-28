@@ -1,0 +1,35 @@
+:root {
+  --bg: #14110e;
+  --surface: #1e1a16;
+  --surface-2: #27211b;
+  --fg: #f4ece3;
+  --muted: #b7aa9c;
+  --line: #3a322b;
+  --brass: #d4a054;
+  --brass-ink: #1a140c;
+  --oxide: #c45c3e;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.45 Georgia, "Times New Roman", serif; }
+button, input, select, textarea { font: inherit; }
+main { max-width: 1040px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 16px; }
+h1, h2, h3 { font-family: Palatino, "Palatino Linotype", serif; margin: 0; }
+.muted { color: var(--muted); }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+.drop { border: 1px dashed var(--brass); min-height: 120px; display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px; }
+button, .file-btn { min-height: 44px; border: 0; border-radius: 12px; padding: 0 14px; background: var(--brass); color: var(--brass-ink); font-weight: 700; cursor: pointer; }
+button.line, .file-btn.line { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+button.ghost { background: transparent; color: var(--muted); }
+nav button { background: var(--surface); color: var(--fg); border: 1px solid var(--line); }
+nav button.active { background: var(--brass); color: var(--brass-ink); }
+textarea, input, select { width: 100%; min-height: 44px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); padding: 8px 10px; }
+textarea { min-height: 160px; }
+.finding { border-left: 4px solid var(--brass); }
+.finding.verify { border-left-color: var(--muted); }
+.finding.high { border-left-color: var(--oxide); }
+.small { font-size: 14px; }
+.grid { display: grid; gap: 12px; }
+@media (min-width: 800px) { .grid.two { grid-template-columns: 1.2fr 0.8fr; } }
+#letter-sheet { white-space: pre-wrap; background: var(--fg); color: var(--brass-ink); }
+@media (pointer: coarse) { button, input, select, textarea, .file-btn { min-height: 44px; } }
