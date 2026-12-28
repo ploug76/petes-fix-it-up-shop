@@ -897,6 +897,10 @@ function scanTradeline(tradeline, file, reportDate, add) {
     const key = accountKey(tradeline);
     if (!key || key !== accountKey(other)) continue;
     if (tradeline.bureau === other.bureau) {
+      // Equifax prints only the last four digits (*DDDD), so the same creditor can have
+      // two different accounts that share those digits. Different open dates mean different accounts.
+      const otherOpened = parseDate(other.dateOpened);
+      if (opened && otherOpened && monthKey(opened) !== monthKey(otherOpened)) continue;
       for (const side of [tradeline, other]) {
         add({
           id: `${side.id}:duplicate-${tradeline.id}-${other.id}`,
@@ -932,7 +936,7 @@ function scanTradeline(tradeline, file, reportDate, add) {
     if (kind !== 'unknown' && statusClass(other.status) !== 'unknown' && kind !== statusClass(other.status)) {
       clashes.push(`status “${tradeline.status}” versus “${other.status}”`);
     }
-    if (clashes.length > 0) {
+    if (clashes.length > 0 && tradeline.bureau !== other.bureau) {
       const facts = `Account ending ${last4(tradeline.accountNumber)}. ${clashes.join('; ')}.`;
       for (const side of [tradeline, other]) {
         const opposite = side.id === tradeline.id ? other : tradeline;

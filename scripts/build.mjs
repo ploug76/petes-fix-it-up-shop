@@ -20,7 +20,7 @@ const workerSource = `(() => {
     if (/^https?:/i.test(url)) return Promise.reject(new Error('Offline shop blocked a network request.'));
     return originalFetch(input, init);
   };
-})();\n${readFileSync(join(root, 'vendor/tesseract/worker.min.js'), 'utf8')}`;
+})();\n${readFileSync(join(root, 'vendor/tesseract/tesseract-core-simd-lstm.wasm.js'), 'utf8')}\n;\n${readFileSync(join(root, 'vendor/tesseract/worker.min.js'), 'utf8')}`;
 
 const ocrAssets = {
   worker: workerSource,

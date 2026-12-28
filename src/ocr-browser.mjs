@@ -9,14 +9,16 @@ export async function ocrCanvas(canvas) {
   if (!assets) throw new Error('OCR assets are not bundled.');
   if (!workerPromise) {
     workerPromise = (async () => {
-      const { createWorker } = await import('../vendor/tesseract/tesseract.esm.min.js');
+      const tesseractModule = await import('../vendor/tesseract/tesseract.esm.min.js');
+      const createWorker = tesseractModule.createWorker || tesseractModule.default?.createWorker || globalThis.Tesseract?.createWorker;
+      if (typeof createWorker !== 'function') throw new Error('The on-device OCR engine did not load.');
       const workerPath = blobUrl(assets.worker, 'text/javascript');
-      const corePath = blobUrl(assets.core, 'text/javascript');
+      const corePath = `${blobUrl(assets.core, 'text/javascript')}#.js`;
       const worker = await createWorker('eng', 1, {
         workerPath,
         corePath,
         langPath: 'https://pete.local/lang',
-        workerBlobURL: true,
+        workerBlobURL: location.protocol !== 'file:',
         gzip: true,
         cacheMethod: 'none',
       });
