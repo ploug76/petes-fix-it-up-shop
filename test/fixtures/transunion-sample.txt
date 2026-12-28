@@ -1,0 +1,36 @@
+Your TransUnion Credit Report
+Personal Credit Report for:
+ALEX SAMPLE
+Date Created:
+03/15/2026
+Visit transunion.com/dispute to start a dispute online.
+Accounts with Adverse Information
+Account Name Account Number
+NORTHWIND CARD ************4412
+Address Phone Monthly Payment
+PO BOX 1000 SAMPLE CITY ST 00000 (555) 010-0100 $0
+Date Opened Responsibility Account Type
+04/02/2018 Individual Account Revolving Account
+Loan Type Balance Date Updated
+CREDIT CARD $3,100 03/01/2026
+Last Payment Made Pay Status Terms
+10/20/2022 Charge-off Paid Monthly
+Date Closed Estimated month and year this item will be removed
+09/15/2023 12/2031
+Payment History
+Jan 2023 Feb 2023 Mar 2023 Apr 2023 May 2023 Jun 2023
+90 CO CO CO CO CO
+Account Name Account Number
+SAMPLE COLLECT LLC ********7781
+Address Phone Monthly Payment
+PO BOX 2000 SAMPLE CITY ST 00000 (555) 010-0200 ---
+Date Opened Responsibility Account Type
+01/10/2025 Individual Account Open Account
+Loan Type Balance Date Updated
+FACTORING COMPANY ACCOUNT $4,500 03/01/2026
+High Balance Original Creditor Past Due
+$4,500 NORTHWIND CARD $4,500
+Pay Status Estimated month and year this item will be removed Remarks
+Collection 01/2032 PLACED FOR COLLECTION
+Regular Inquiries
+SAMPLE LENDER 04/01/2025
