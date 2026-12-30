@@ -336,7 +336,9 @@ function mapExperianToken(token, meta) {
   if (/^(?:30|60|90|120|150|180)$/.test(t)) return t;
   if (/^(?:C|c)$/.test(t)) return 'CO';
   if (t === '©' || t === '®') return (meta.isCollection || meta.isChargeOff) ? 'CO' : 'ND';
-  if (/^(?:ND|no|No|NO|wo|WO|CL|cL|as|Bi|p|h|ha|R|-|—|~|\.|\|)$/.test(t)) return 'ND';
+  // OCR misreads of the "ND" (no data) glyph and of "90" inside Experian grids
+  if (/^(?:ND|no|No|NO|wo|WO|CL|cL|as|Bi|p|h|ha|R|M|-|—|~|\.|\|)$/.test(t)) return 'ND';
+  if (/^9[%&]$/.test(t)) return '90';
   const norm = normalizeHistoryCode(t, 'experian');
   if (/^(OK|ND|CO|VS|\d{2,3})$/.test(norm)) return norm;
   return null;

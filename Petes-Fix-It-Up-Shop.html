@@ -28042,9 +28042,6 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
     const shared = origTokens.filter((t) => credTokens.includes(t));
     return shared.length >= 2 || shared.length === 1 && origTokens.length === 1 && credTokens.length === 1;
   }
-  function linkedDebt(left, right) {
-    return debtsLinked(left, right) || debtsLinked(right, left);
-  }
   function scan(file) {
     const findings2 = [];
     const seen = /* @__PURE__ */ new Set();
@@ -28812,10 +28809,10 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
       };
     });
   }
-  function looseAccount(chunk, heading2) {
+  function looseAccount(chunk, heading) {
     const block = {};
     const lines = chunk.split("\n").map((line) => line.trim()).filter(Boolean);
-    const headingLines = heading2.split("\n").map((line) => line.trim()).filter(Boolean);
+    const headingLines = heading.split("\n").map((line) => line.trim()).filter(Boolean);
     const guessed = [...headingLines].reverse().find((line) => !/:$/.test(line) && !/^account\b/i.test(line));
     if (guessed) block.creditor = guessed.replace(/[:*]+$/g, "").trim();
     const take = (pattern, key) => {
@@ -28855,10 +28852,10 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
       const chunks = source.split(/(?=(?:^|\n)\s*Account\s*(?:Number|#|No\.?)\s*[:#])/i);
       if (chunks.length > 1) {
         tradelines = chunks.slice(1).map((chunk, index) => {
-          const heading2 = chunks[index] ?? "";
-          const bureau = detectBureau(`${heading2}
+          const heading = chunks[index] ?? "";
+          const bureau = detectBureau(`${heading}
 ${chunk}`);
-          return blockToTradeline(looseAccount(chunk, heading2), bureau === "unknown" ? headBureau : bureau);
+          return blockToTradeline(looseAccount(chunk, heading), bureau === "unknown" ? headBureau : bureau);
         }).filter(Boolean);
         if (tradelines.length === 0) warnings.push("Saw account-number lines but could not read the fields around them.");
       } else {
@@ -28890,48 +28887,31 @@ P.O. Box 2000
 Chester, PA 19016`,
     unknown: "[Bureau dispute address printed on your report]"
   };
-  var IDENTITY_CLAIM = /not mine|isn.?t mine|is not mine|does not belong|do not owe|don't owe|never (had|opened)|identity theft/i;
-  var DELETE_ACCURATE_CLAIM = /delete (the )?(true|accurate)|remove accurate history|dispute true history/i;
-  var REAGE_CLAIM = /move (the )?(first|dofd|delinquency).{0,24}later|later (dofd|delinquency)|re-?age/i;
-  function mailFindings(findings2, tradelineId) {
-    return findings2.filter((finding) => finding.mail && finding.tradelineId === tradelineId);
+  function roundItemsForBureau(file, bureau, findings2, round) {
+    const list = file.tradelines || [];
+    return findings2.filter((finding) => {
+      if (finding.round !== round) return false;
+      const ids = finding.tradelineIds && finding.tradelineIds.length ? finding.tradelineIds : finding.tradelineId ? [finding.tradelineId] : [];
+      if (!ids.length) return (finding.bureaus || []).includes(bureau);
+      return ids.some((id) => list.some((tradeline) => tradeline.id === id && tradeline.bureau === bureau));
+    });
   }
-  function reviewClaim(findings2, claim = "") {
-    const mail = findings2.filter((finding) => finding.mail);
-    const held = findings2.filter((finding) => !finding.mail);
-    const reasons = [];
-    if (IDENTITY_CLAIM.test(claim) && mail.length === 0) {
-      reasons.push("This shop will not write an identity dispute about an account the file does not contradict.");
+  function roundItemBlock(file, finding, index, round) {
+    const list = file.tradelines || [];
+    const ids = finding.tradelineIds && finding.tradelineIds.length ? finding.tradelineIds : finding.tradelineId ? [finding.tradelineId] : [];
+    const accounts = ids.map((id) => list.find((t) => t.id === id)).filter(Boolean);
+    const lines = [`${index}. ${finding.title}`];
+    for (const account of accounts) {
+      lines.push(`   ${bureauName(account.bureau)}: ${account.creditor}${account.accountNumber ? `, account ${account.accountNumber}` : ""}${account.dateOpened ? `, opened ${formatDate(account.dateOpened)}` : ""}`);
     }
-    if (DELETE_ACCURATE_CLAIM.test(claim) && mail.length === 0) {
-      reasons.push("This shop will not dispute true history just to seek deletion.");
-    }
-    if (REAGE_CLAIM.test(claim) || mail.length === 0 && held.some((finding) => finding.id.includes("dofd-earlier"))) {
-      reasons.push("This shop will not challenge an earlier first-delinquency date. Asking a furnisher to move that date can start the seven-year clock over.");
-    }
-    if (mail.length === 0 && held.some((finding) => finding.id.includes("stale-report"))) {
-      reasons.push("An open account that has not been updated lately is too weak to mail by itself.");
-    }
-    if (mail.length === 0 && held.some((finding) => finding.id.includes("unknown-code"))) {
-      reasons.push("A payment code on the grid could not be read. No letter until that code is filled in.");
-    }
-    if (mail.length === 0 && reasons.length === 0) {
-      reasons.push("Nothing on this file is a contradiction this shop will stand behind.");
-    }
-    const suppressed = [];
-    if (mail.length > 0 && held.some((finding) => finding.id.includes("dofd-earlier"))) {
-      suppressed.push("An earlier delinquency date was left out of the letter so it cannot restart the clock.");
-    }
-    if (mail.length > 0 && held.some((finding) => finding.id.includes("stale-report"))) {
-      suppressed.push("A stale reporting date was left out. It does not go out on its own, and it is not padding this letter.");
-    }
-    if (IDENTITY_CLAIM.test(claim)) {
-      suppressed.push("An identity claim was not added. The letter only argues fields that contradict each other.");
-    }
-    return { mail: mail.length > 0, reasons, suppressed };
+    lines.push(`   What the reports show: ${finding.plain}`);
+    if (finding.evidence) lines.push(`   Where: ${finding.evidence}`);
+    lines.push(`   Request: ${round === 2 ? finding.demand || "Please verify this information." : finding.demand || "Correct this information, or delete it if it cannot be verified."}`);
+    return lines.join("\n");
   }
-  function heading(file, dateLine) {
-    return [
+  function roundLetter(file, bureau, findings2, round, dateLine) {
+    const items = roundItemsForBureau(file, bureau, findings2, round);
+    const head = [
       dateLine,
       "",
       file.consumerName || "[Your full name]",
@@ -28939,264 +28919,31 @@ Chester, PA 19016`,
       "[City, State ZIP]",
       "[Last four of SSN, optional]",
       "",
-      "Re: Dispute of Metro 2 fields that cannot all be true",
-      `Report date used: ${formatDate(file.reportDate)}`,
-      ""
-    ].join("\n");
-  }
-  function refusalLetter(file, dateLine, findings2, claim) {
-    const review = reviewClaim(findings2, claim);
-    return [
-      heading(file, dateLine),
-      "NOTHING TO MAIL",
-      "",
-      "This is not a dispute letter. Do not send it.",
-      "",
-      ...review.reasons.map((reason) => `- ${reason}`),
-      "",
-      "Accurate history stays. This shop does not invent a dispute, and it does not ask to move a delinquency date later."
-    ].join("\n");
-  }
-  function accountTitle(tradeline) {
-    const tail = String(tradeline.accountNumber ?? "").replace(/\D/g, "").slice(-4);
-    return `${tradeline.creditor || "Unnamed account"}${tail ? `, account ending ${tail}` : " (no account number on the report)"}`;
-  }
-  function historyLine(tradeline) {
-    const rows = sortedHistory(tradeline.paymentHistory);
-    if (!rows.length) return "not reported";
-    return rows.map((row) => `${row.ym}:${row.code}`).join(", ");
-  }
-  function fieldBlock(tradeline) {
-    const lines = [
-      `Account Status (Field 17A): ${tradeline.status || "not reported"}`,
-      `Payment History Profile (Field 18): ${historyLine(tradeline)}`,
-      `Date Opened (Field 10): ${formatDate(tradeline.dateOpened)}`,
-      `Credit Limit (Field 11): ${money(tradeline.creditLimit)}`,
-      `Highest Credit (Field 12): ${money(tradeline.highBalance)}`,
-      `Current Balance (Field 21): ${money(tradeline.balance)}`,
-      `Amount Past Due (Field 22): ${money(tradeline.pastDue)}`,
-      `Original Charge-off Amount (Field 23): ${money(tradeline.chargeOffAmount)}`,
-      `Date of Account Information (Field 24): ${formatDate(tradeline.dateReported)}`,
-      `FCRA Date of First Delinquency (Field 25): ${formatDate(tradeline.dofd)}`,
-      `Date Closed (Field 26): ${formatDate(tradeline.dateClosed)}`,
-      `Date of Last Payment (Field 27): ${formatDate(tradeline.dateOfLastPayment)}`
-    ];
-    if (tradeline.dischargedBankruptcy || /bankrupt/i.test(`${tradeline.status} ${tradeline.remarks}`)) {
-      lines.push(`Consumer Information Indicator (Field 38): bankruptcy or discharge is noted (${tradeline.status || tradeline.remarks || "flagged on the report"})`);
-    }
-    if (tradeline.isCollection || /collection/i.test(`${tradeline.accountType} ${tradeline.status}`)) {
-      lines.push(`Original Creditor Name (K1 segment): ${tradeline.originalCreditor || "not reported"}`);
-    }
-    return lines.join("\n");
-  }
-  function hasId(findings2, part) {
-    return findings2.some((finding) => finding.id.includes(part));
-  }
-  function crossPartner(tradeline, tradelines) {
-    const key = accountKey(tradeline);
-    if (!key) return null;
-    return tradelines.find((other) => other.id !== tradeline.id && other.bureau !== tradeline.bureau && accountKey(other) === key) ?? null;
-  }
-  function balancePartner(tradeline, tradelines) {
-    return tradelines.find((other) => other.id !== tradeline.id && linkedDebt(tradeline, other) && (tradeline.isCollection || other.isCollection || /collection/i.test(`${tradeline.status} ${other.status} ${tradeline.accountType} ${other.accountType}`))) ?? null;
-  }
-  function whyParagraphs(tradelines, findings2, file, allTradelines) {
-    const paragraphs = [];
-    const primary = tradelines[0];
-    const newest = newestCoded(primary.paymentHistory);
-    const chain = uncuredChainStart(primary.paymentHistory);
-    const jump = firstLadderJump(primary.paymentHistory);
-    const payMonth = monthKeyOf(primary.dateOfLastPayment);
-    if (hasId(findings2, "last-pay") || hasId(findings2, "paid-after-reported") || hasId(findings2, "reported-before-history")) {
-      const bits = [];
-      if (hasId(findings2, "last-pay-late") || hasId(findings2, "last-pay-nd") || hasId(findings2, "last-pay-missing-cell")) {
-        const cell = sortedHistory(primary.paymentHistory).find((row) => row.ym === payMonth);
-        bits.push(`Field 27, Date of Last Payment, is ${formatDate(primary.dateOfLastPayment)}${payMonth ? `, which falls in ${payMonth}` : ""}. Field 18, the Payment History Profile, ${cell ? `codes that same month ${cell.code}` : `has no cell for ${payMonth}`}. A last-payment date means a payment was received. A ${cell ? cell.code : "missing"} code for that month does not. Both cannot be true in one Base Segment.`);
-      }
-      if (hasId(findings2, "paid-after-reported")) {
-        bits.push(`Field 27 is also after Field 24, Date of Account Information (${formatDate(primary.dateReported)}). A payment cannot post after the date the record claims to be current.`);
-      }
-      if (hasId(findings2, "reported-before-history") && newest) {
-        bits.push(`Field 24 says the record is current as of ${formatDate(primary.dateReported)}, but Field 18 already contains ${newest.ym} coded ${newest.code}. The profile cannot include a month later than its own as-of date.`);
-      }
-      if (bits.length) paragraphs.push(bits.join(" "));
-    }
-    if (hasId(findings2, "dofd-reage") || hasId(findings2, "dofd-after-chargeoff") || hasId(findings2, "collection-reage") || hasId(findings2, "obsolete") || hasId(findings2, "dofd-before-open") || hasId(findings2, "dofd-missing")) {
-      const bits = [];
-      if (hasId(findings2, "dofd-reage") && chain) {
-        bits.push(`Field 25, the FCRA date of first delinquency, is ${formatDate(primary.dofd)}. Field 18 already shows an uncured delinquency chain that starts in ${chain}. Field 25 cannot be later than that chain. The two dates describe two different starts for the same debt, and the later one would keep the negative item on the report past 15 U.S.C. \xA71681c. I am not asking you to move an earlier date later.`);
-      }
-      if (hasId(findings2, "dofd-after-chargeoff")) {
-        bits.push(`Field 25 (${formatDate(primary.dofd)}) is also after the charge-off date on the report (${formatDate(primary.chargeOffDate)}). A charge-off follows a delinquency. It does not come first.`);
-      }
-      if (hasId(findings2, "collection-reage")) {
-        const earlier = allTradelines.find((other) => linkedDebt(primary, other) && other.id !== primary.id);
-        bits.push(`This collection's Field 25 is ${formatDate(primary.dofd)}, on or after the date the collection itself opened (${formatDate(primary.dateOpened)}). ${earlier ? `${earlier.creditor} already shows an earlier delinquency (${uncuredChainStart(earlier.paymentHistory) || formatDate(earlier.dofd)}). ` : ""}Opening a collection is not a new date of first delinquency. The K1 original creditor's date is the one the clock uses.`);
-      }
-      if (hasId(findings2, "obsolete") || hasId(findings2, "obsolete-months")) {
-        const deadline = reportingDeadline(primary.dofd);
-        bits.push(`Counted from Field 25, seven years plus 180 days ${deadline ? `ended ${formatDate(deadline)}` : "has passed"}. This report is dated ${formatDate(file.reportDate)}. Field 18 still prints delinquency codes that are too old. Delete them. Do not update the tradeline and do not re-age it.`);
-      }
-      if (hasId(findings2, "dofd-before-open")) {
-        bits.push(`Field 25 (${formatDate(primary.dofd)}) is before Field 10, Date Opened (${formatDate(primary.dateOpened)}). The account cannot go delinquent before it exists.`);
-      }
-      if (hasId(findings2, "dofd-missing") && findings2.some((finding) => finding.mail && finding.id.includes("dofd-missing"))) {
-        bits.push("Field 25 is blank on a charged-off, collection, or otherwise derogatory tradeline. Without that date the seven-year clock cannot be checked against Field 18, so the record is incomplete.");
-      }
-      if (bits.length) paragraphs.push(bits.join(" "));
-    }
-    if (hasId(findings2, "ladder-") || hasId(findings2, "last-pay-missing-cell") || hasId(findings2, "history-before-open") || hasId(findings2, "lates-after-chargeoff")) {
-      const bits = [];
-      if (jump && hasId(findings2, "ladder-")) {
-        bits.push(`Field 18 jumps from ${jump.from.code} in ${jump.from.ym} to ${jump.to.code} in ${jump.to.ym}. A Metro 2 payment history ages one 30-day bucket per month. The month that would connect those codes is missing, so the profile is not a complete record.`);
-      }
-      if (hasId(findings2, "history-before-open")) {
-        bits.push(`Field 18 also shows months before Field 10, Date Opened (${formatDate(primary.dateOpened)}). History from before the account existed is not this account's history.`);
-      }
-      if (hasId(findings2, "lates-after-chargeoff")) {
-        bits.push(`After the charge-off date ${formatDate(primary.chargeOffDate)}, Field 18 keeps aging into new 30/60/90 codes. Those later codes are a new delinquency cycle, which is how a charged-off account gets re-aged.`);
-      }
-      if (bits.length) paragraphs.push(bits.join(" "));
-    }
-    if (hasId(findings2, "current-but-late") || hasId(findings2, "status-vs-newest") || hasId(findings2, "current-but-pastdue")) {
-      const bits = [];
-      if (newest && (hasId(findings2, "current-but-late") || hasId(findings2, "status-vs-newest"))) {
-        bits.push(`Field 17A, Account Status, says \u201C${primary.status || "not reported"}\u201D. The newest coded month in Field 18 is ${newest.ym} coded ${newest.code}. Account Status has to describe the same condition as that newest Payment History Profile character. Field 24, Date of Account Information, is ${formatDate(primary.dateReported)}, so this is the record the furnisher says is current. Those codes cannot all be true at once.`);
-      }
-      if (hasId(findings2, "current-but-pastdue")) {
-        bits.push(`Field 17A is still a current status while Field 22, Amount Past Due, is ${money(primary.pastDue)}. Current and past due are opposites.`);
-      }
-      if (bits.length) paragraphs.push(bits.join(" "));
-    }
-    if (hasId(findings2, "pastdue-over-balance") || hasId(findings2, "zero-but-pastdue") || hasId(findings2, "balance-over-cap")) {
-      paragraphs.push(`Field 21, Current Balance, is ${money(primary.balance)}. Field 22, Amount Past Due, is ${money(primary.pastDue)}. ${hasId(findings2, "pastdue-over-balance") ? "The amount past due cannot be larger than the balance. " : ""}${hasId(findings2, "zero-but-pastdue") ? "A zero balance cannot still be past due. " : ""}${hasId(findings2, "balance-over-cap") ? `The balance is also above both the credit limit (${money(primary.creditLimit)}) and the high credit (${money(primary.highBalance)}) by more than a fee would explain. ` : ""}The dollars in this Base Segment do not describe one possible debt.`);
-    }
-    if (hasId(findings2, "bankruptcy-balance")) {
-      paragraphs.push(`Field 38, the Consumer Information Indicator, marks this tradeline as included in a bankruptcy discharge (${primary.status || primary.remarks || "discharge noted"}). Field 21 is still ${money(primary.balance)} and Field 22 is still ${money(primary.pastDue)}. A discharged debt is not an open balance. After discharge those amounts are zero.`);
-    }
-    if (hasId(findings2, "double-balance")) {
-      const partner = tradelines[1] || balancePartner(primary, allTradelines);
-      const collection = [primary, partner].find((item) => item && (item.isCollection || /collection/i.test(`${item.accountType} ${item.status}`)));
-      const original = [primary, partner].find((item) => item && item !== collection);
-      if (collection && original) {
-        paragraphs.push(`${original.creditor} reports Field 21 Current Balance ${money(original.balance)} and ${collection.creditor} reports Field 21 Current Balance ${money(collection.balance)} for the same debt${collection.originalCreditor ? ` (K1 original creditor: ${collection.originalCreditor})` : ""}. A sold account's seller balance goes to zero. A debt that was not sold is not also a collection balance. Both Field 21 amounts cannot be owed at once.`);
-      }
-    }
-    if (hasId(findings2, "cross-")) {
-      const partner = crossPartner(primary, allTradelines);
-      if (partner) {
-        paragraphs.push(`${bureauName(primary.bureau)} and ${bureauName(partner.bureau)} published the same account ending ${accountKey(primary).split("|")[1]} with Metro 2 values that cannot both be the file. ${bureauName(primary.bureau)} Field 17A is \u201C${primary.status || "not reported"}\u201D and Field 21 is ${money(primary.balance)}; Field 25 is ${formatDate(primary.dofd)}. ${bureauName(partner.bureau)} Field 17A is \u201C${partner.status || "not reported"}\u201D and Field 21 is ${money(partner.balance)}; Field 25 is ${formatDate(partner.dofd)}. One Base Segment cannot be two balances or two first-delinquency dates. Quote both copies so a one-word \u201Cverified\u201D cannot ignore the other bureau.`);
-      }
-    }
-    if (hasId(findings2, "duplicate-")) {
-      paragraphs.push(`The same account ending ${String(primary.accountNumber ?? "").replace(/\D/g, "").slice(-4)} is listed twice at ${bureauName(primary.bureau)}. One debt is one tradeline. A second Field 21 balance double-counts the same debt.`);
-    }
-    if (hasId(findings2, "closed-before-open") || hasId(findings2, "paid-after-close") || hasId(findings2, "paid-before-open")) {
-      const bits = [];
-      if (hasId(findings2, "closed-before-open")) bits.push(`Field 26, Date Closed, is ${formatDate(primary.dateClosed)} and Field 10, Date Opened, is ${formatDate(primary.dateOpened)}. The account cannot close before it opens.`);
-      if (hasId(findings2, "paid-after-close")) bits.push(`Field 27, Date of Last Payment, is ${formatDate(primary.dateOfLastPayment)}, after Field 26, Date Closed (${formatDate(primary.dateClosed)}).`);
-      if (hasId(findings2, "paid-before-open")) bits.push(`Field 27 is ${formatDate(primary.dateOfLastPayment)}, before Field 10, Date Opened (${formatDate(primary.dateOpened)}).`);
-      paragraphs.push(bits.join(" "));
-    }
-    if (hasId(findings2, "no-account-number")) {
-      paragraphs.push("The tradeline is derogatory and Field 7, the consumer account number, is blank. An item that cannot be tied to an account cannot be verified as accurate.");
-    }
-    const covered = paragraphs.length > 0;
-    if (!covered) {
-      for (const finding of findings2.filter((item) => item.mail)) {
-        paragraphs.push(`${finding.title}. ${finding.facts} ${finding.demand}`);
-      }
-    }
-    return paragraphs;
-  }
-  function demandFor(findings2) {
-    const mailed = findings2.filter((finding) => finding.mail);
-    const hasDelete = mailed.some((finding) => finding.severity === "delete");
-    if (hasDelete) {
-      return "Delete this tradeline unless you can produce one Metro 2 Base Segment in which every field quoted above is true at the same time, including the Payment History Profile. If you correct a field instead, send the corrected value next to the old one. Do not answer with the single word \u201Cverified.\u201D";
-    }
-    return "Correct the fields so they can exist together. This is a correction demand. It is weaker as a pure deletion case, and I am not asking you to delete accurate history.";
-  }
-  function groupTradelines(selected, findings2, allTradelines) {
-    const used = /* @__PURE__ */ new Set();
-    const groups = [];
-    for (const tradeline of selected) {
-      if (used.has(tradeline.id)) continue;
-      const mine = mailFindings(findings2, tradeline.id);
-      if (mine.length === 0) continue;
-      const partner = balancePartner(tradeline, selected);
-      const partnerMail = partner ? mailFindings(findings2, partner.id) : [];
-      const shareBalance = partner && partnerMail.some((finding) => finding.id.includes("double-balance")) && mine.some((finding) => finding.id.includes("double-balance"));
-      if (shareBalance) {
-        used.add(tradeline.id);
-        used.add(partner.id);
-        groups.push({ tradelines: [tradeline, partner], findings: [...mine, ...partnerMail] });
-      } else {
-        used.add(tradeline.id);
-        groups.push({ tradelines: [tradeline], findings: mine });
-      }
-    }
-    return groups;
-  }
-  function tradelineSection(group, file, allTradelines) {
-    const blocks = group.tradelines.map((tradeline) => [`${accountTitle(tradeline)}`, `Bureau copy: ${bureauName(tradeline.bureau)}`, fieldBlock(tradeline)].join("\n"));
-    const why = whyParagraphs(group.tradelines, group.findings, file, allTradelines);
-    return [
-      ...blocks,
-      "",
-      "Why these codes cannot all be true:",
-      ...why.map((paragraph, index) => `${index + 1}. ${paragraph}`),
-      "",
-      `Demand: ${demandFor(group.findings)}`
-    ].join("\n");
-  }
-  function firstLetterClose() {
-    return [
-      "",
-      "I am not disputing accurate information. I am disputing the items above because those Metro 2 fields contradict each other, a required date is missing, or the item is too old to report. I am not making an identity dispute.",
-      "",
-      "Please finish the investigation in the 30 days required by 15 U.S.C. \xA71681i(a)(1) (45 days only if I send more information during that window). If an item is inaccurate, incomplete, or cannot be verified, delete it or correct it under \xA71681i(a)(5)(A). Do not meet a contradiction with the single word \u201Cverified.\u201D",
-      "",
-      "With the results, send the method of verification required by \xA71681i(a)(6)(B)(iii) and \xA71681i(a)(7): who you contacted, what you sent them, and what they sent back. If you say verified and the same break is still on the new report, the next letter will ask for that procedure. It will not repeat this one.",
-      "",
-      "Sincerely,",
-      "",
-      "[Your signature]",
-      "[Your printed name]"
-    ].join("\n");
-  }
-  function sectionsFor(file, findings2, predicate) {
-    const selected = (file.tradelines ?? []).filter(predicate);
-    return groupTradelines(selected, findings2, file.tradelines ?? []).map((group) => tradelineSection(group, file, file.tradelines ?? []));
-  }
-  function bureauLetter(file, bureau, findings2, tradelines, dateLine, claim = "") {
-    const list = tradelines ?? file.tradelines ?? [];
-    const relevant = findings2.filter((finding) => list.some((tradeline) => tradeline.id === finding.tradelineId && tradeline.bureau === bureau));
-    const review = reviewClaim(relevant, claim);
-    if (!review.mail) return refusalLetter(file, dateLine, relevant, claim);
-    const sections = sectionsFor({ ...file, tradelines: list }, findings2, (tradeline) => tradeline.bureau === bureau && mailFindings(findings2, tradeline.id).length > 0);
-    return [
-      heading(file, dateLine),
       BUREAU_ADDRESS[bureau] || BUREAU_ADDRESS.unknown,
       "",
       `To whom it may concern at ${bureauName(bureau)}:`,
-      "",
-      "Under 15 U.S.C. \xA71681i, I dispute the tradelines below. This is not a statement that an account was \u201Clate.\u201D It is a Metro 2 coding rebuttal: the fields printed on the file cannot all be true in one Base Segment at the same time.",
-      "",
-      "Confirm the dispute address on your own report before you mail this. An old post office box misses the 30-day clock.",
-      "",
-      sections.join("\n\n"),
-      firstLetterClose()
-    ].join("\n");
-  }
-  function packet(file, findings2, dateLine) {
-    const parts = [`PETE'S FIX IT UP SHOP`, `Report date: ${file.reportDate || "[not entered]"}`, `Written: ${dateLine}`, ""];
-    for (const bureau of ["equifax", "experian", "transunion"]) {
-      if ((file.tradelines || []).some((item) => item.bureau === bureau)) {
-        parts.push(bureauLetter(file, bureau, findings2, file.tradelines, dateLine), "", "-----", "");
-      }
+      ""
+    ];
+    if (!items.length) {
+      return [...head, `NOTHING TO MAIL FOR ROUND ${round}`, "", `No Round ${round} items are addressed to ${bureauName(bureau)}. Do not send this.`, ""].join("\n");
     }
-    return parts.join("\n");
+    const intro = round === 1 ? `Under 15 U.S.C. \xA71681i, I dispute the items below. Each one is a difference or omission printed on my credit reports. Please investigate each item and correct it, or delete it if it cannot be verified.` : `Under 15 U.S.C. \xA71681i, I ask you to verify the items below. Please check each one and correct anything that is not accurate or complete, or delete it if it cannot be verified.`;
+    return [
+      ...head,
+      round === 1 ? "Re: Dispute of inaccurate or incomplete credit information (Round 1)" : "Re: Request to verify credit information (Round 2)",
+      `Report date used: ${formatDate(file.reportDate)}`,
+      "",
+      intro,
+      "",
+      ...items.map((finding, index) => roundItemBlock(file, finding, index + 1, round)),
+      "",
+      "Please finish the investigation within the time allowed by \xA71681i(a)(1). If any item is inaccurate, incomplete, or cannot be verified, delete it or correct it under \xA71681i(a)(5)(A). Please send me the results and an updated copy of my report.",
+      "",
+      "Sincerely,",
+      "",
+      file.consumerName || "[Your full name]",
+      ""
+    ].join("\n");
   }
 
   // src/parsers/common.mjs
@@ -29326,6 +29073,607 @@ Chester, PA 19016`,
     return false;
   }
 
+  // src/rounds.mjs
+  var LAW_611 = "15 U.S.C. \xA71681i(a)(5)(A) \u2014 information that is inaccurate, incomplete, or cannot be verified must be deleted or modified.";
+  function tl(file, id) {
+    return (file.tradelines || []).find((item) => item.id === id) || null;
+  }
+  function bn(bureau) {
+    return bureauName(bureau);
+  }
+  function moneyText(value) {
+    if (value == null) return "blank";
+    return `$${Number(value).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
+  }
+  function pageStarts(text, bureau) {
+    const starts = [];
+    const lines = text.split("\n");
+    if (bureau === "experian") {
+      lines.forEach((line, index) => {
+        const m = /^\s*(\d{1,2})\s*of\s*\d{1,2}\b/.exec(line);
+        if (m) starts.push({ line: index, page: Number(m[1]) });
+      });
+      return { lines, starts, footerAfter: true };
+    }
+    if (bureau === "equifax") {
+      lines.forEach((line, index) => {
+        const m = /\bPage (\d{1,2}) of \d{1,2}\b/.exec(line);
+        if (m) starts.push({ line: index, page: Number(m[1]) });
+      });
+      return { lines, starts, footerAfter: true };
+    }
+    lines.forEach((line, index) => {
+      if (line.includes("\f")) starts.push({ line: index, page: starts.length + 2 });
+    });
+    return { lines, starts, footerAfter: false };
+  }
+  function pageForLine(info2, lineIndex) {
+    if (!info2.starts.length) return null;
+    if (info2.footerAfter) {
+      const next = info2.starts.find((s) => s.line >= lineIndex);
+      return next ? next.page : null;
+    }
+    let page = 1;
+    for (const s of info2.starts) {
+      if (s.line <= lineIndex) page = s.page;
+      else break;
+    }
+    return page;
+  }
+  function nameNeedles(tradeline) {
+    const names = [tradeline.creditor, tradeline.originalCreditor].filter(Boolean).map((n) => String(n).toUpperCase().replace(/\s+/g, " ").trim());
+    const canon = canonicalCreditor(tradeline.creditor);
+    const alias = {
+      cfna: ["CFNA", "CREDIT FIRST", "BSRO"],
+      "first premier": ["FIRST PREMIER", "PREMIER BANKCARD"],
+      "first savings": ["FIRST SAVINGS"],
+      "family support": ["CHILD SUPPORT", "FAMILY SUPPORT"],
+      "self renttrack": ["SELF"],
+      esusu: ["ESUSU"],
+      "comenity gasbuddy": ["COMENITY"],
+      "navy federal": ["NAVY FEDERAL"],
+      "jefferson capital": ["JEFFERSON"],
+      "capital one": ["CAPITAL ONE"],
+      "cb indigo": ["INDIGO"],
+      merrick: ["MERRICK"],
+      onemain: ["ONEMAIN"]
+    }[canon] || [];
+    return [.../* @__PURE__ */ new Set([...names, ...alias])].filter((n) => n.length >= 4);
+  }
+  var MONTHS2 = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  function openedForms(opened) {
+    if (!opened) return [];
+    const [y, m, d] = opened.split("-");
+    return [`${m}/${d}/${y}`, opened, `${MONTHS2[Number(m) - 1]} ${d}, ${y}`, `${MONTHS2[Number(m) - 1]} ${Number(d)}, ${y}`];
+  }
+  function moneyForms(value) {
+    if (value == null) return [];
+    const n = Number(value);
+    return [`$${n.toLocaleString("en-US")}`, `$${n.toLocaleString("en-US", { minimumFractionDigits: 2 })}`];
+  }
+  function isAddressLine(line) {
+    return /^\s*(address|contact info)\b/i.test(line) || /\b(PO BOX|P\.O\. BOX)\b/i.test(line) && !/account/i.test(line);
+  }
+  function locateEvidence(file, tradeline) {
+    if (!tradeline) return "";
+    const report = (file.reports || []).find((r) => r.id === tradeline.reportId);
+    const text = report?.sourceText;
+    if (!text) return `${bn(tradeline.bureau)}`;
+    const info2 = pageStarts(text, tradeline.bureau);
+    const needles = nameNeedles(tradeline);
+    const opened = openedForms(tradeline.dateOpened);
+    const amounts = [...moneyForms(tradeline.balance), ...moneyForms(tradeline.highBalance)];
+    const candidates = [];
+    info2.lines.forEach((line, index) => {
+      const upper = line.toUpperCase().replace(/\s+/g, " ");
+      if (isAddressLine(line)) return;
+      if (needles.some((n) => upper.includes(n))) candidates.push(index);
+    });
+    if (!candidates.length) return `${bn(tradeline.bureau)}`;
+    let chosen = candidates[0];
+    let best = -1;
+    for (const index of candidates) {
+      const window2 = info2.lines.slice(index, index + 16).join("\n");
+      let score = 0;
+      if (opened.length && opened.some((o) => window2.includes(o))) score += 4;
+      if (amounts.length && amounts.some((a) => window2.includes(a))) score += 2;
+      if (/account name|account number|^\s*[A-Z0-9\/&.,' -]+ - (Closed|Open)/i.test(info2.lines[index]) || / - (Closed|Open)\s*$/.test(info2.lines[index])) score += 1;
+      if (score > best) {
+        best = score;
+        chosen = index;
+      }
+    }
+    const page = pageForLine(info2, chosen);
+    return `${bn(tradeline.bureau)}${page ? ` p.${page}` : ""} line ${chosen + 1}`;
+  }
+  function evidenceFor(file, ids) {
+    const parts = [];
+    for (const id of ids || []) {
+      const t = tl(file, id);
+      if (!t) continue;
+      const loc = locateEvidence(file, t);
+      if (loc && !parts.includes(loc)) parts.push(loc);
+    }
+    return parts.join("; ");
+  }
+  function groupKey(t) {
+    const canon = canonicalCreditor(t.creditor);
+    const orig = t.isCollection ? String(t.originalCreditor || "").toLowerCase() : "";
+    return `${canon}|${orig}|${t.dateOpened || ""}`;
+  }
+  function matchedGroup(file, tradeline) {
+    if (!tradeline) return [];
+    const canon = canonicalCreditor(tradeline.creditor);
+    return (file.tradelines || []).filter((t) => {
+      if (canonicalCreditor(t.creditor) !== canon) return false;
+      if (tradeline.isCollection && t.isCollection) {
+        return String(t.originalCreditor || "").toLowerCase() === String(tradeline.originalCreditor || "").toLowerCase();
+      }
+      if (tradeline.dateOpened && t.dateOpened && tradeline.dateOpened !== t.dateOpened) {
+        return canon === "family support";
+      }
+      return true;
+    });
+  }
+  function sameMonth(a, b) {
+    return a && b && String(a).slice(0, 7) === String(b).slice(0, 7);
+  }
+  function monthsApart(a, b) {
+    const [ay, am] = String(a).split("-").map(Number);
+    const [by, bm] = String(b).split("-").map(Number);
+    return Math.abs(ay * 12 + am - (by * 12 + bm));
+  }
+  function splitClauses(text) {
+    return String(text || "").split(/;\s+(?=(?:possible payment history|payment history|balance|past due|closed limit|limit|high balance|opened|closed|DOFD|last payment|status|scheduled removal)\b)/).map((s) => s.trim().replace(/\.$/, "")).filter(Boolean);
+  }
+  function clauseField(clause) {
+    const m = /^(possible payment history|payment history|balance|past due|closed limit|limit|high balance|opened|closed|DOFD|last payment|status|scheduled removal)\b/.exec(clause);
+    return m ? m[1] : "other";
+  }
+  function isDeferredStudent(t) {
+    return /education|student/i.test(`${t.accountType || ""} ${t.remarks || ""}`) && /defer/i.test(`${t.remarks || ""} ${t.status || ""}`);
+  }
+  function negativeAccount(t) {
+    return Boolean(t.isChargeOff || t.isCollection);
+  }
+  function latestReports(file) {
+    const map = /* @__PURE__ */ new Map();
+    for (const t of file.tradelines || []) {
+      const key = `${t.bureau}|${canonicalCreditor(t.creditor)}|${t.isCollection ? String(t.originalCreditor || "").toLowerCase() : ""}|${t.dateOpened || ""}|${t.accountNumber || ""}|${t.highBalance ?? ""}`;
+      const cur = map.get(key);
+      if (!cur || String(t.reportDate || "") >= String(cur.reportDate || "")) map.set(key, t);
+    }
+    return [...map.values()];
+  }
+  function mk(base) {
+    return {
+      confidence: base.round === 1 ? "high" : "verify",
+      mail: base.round === 1,
+      severity: base.severity || (base.round === 1 ? "correct" : "watch"),
+      pressure: base.pressure ?? (base.round === 1 ? 4 : 2),
+      ...base
+    };
+  }
+  function assignRounds(findings2, file) {
+    const out = [];
+    const push = (item) => {
+      if (!item) return;
+      if (out.some((existing) => existing.id === item.id)) return;
+      out.push(item);
+    };
+    const coveredTradelines = /* @__PURE__ */ new Set();
+    for (const finding of findings2) {
+      const id = String(finding.id);
+      if (id.startsWith("inquiry-checklist:")) {
+        push({ ...finding, round: null, checklist: true, mail: false });
+        continue;
+      }
+      if (/:cross-group-/.test(id) || /:cross-minor-/.test(id)) {
+        const primary = tl(file, finding.tradelineId);
+        const group = matchedGroup(file, primary);
+        const ids = group.map((t2) => t2.id);
+        const bureaus = [...new Set(group.map((t2) => t2.bureau))];
+        const body = String(finding.plain || "").replace(/^[^:]*? do not match on [^:]*?: /, "").replace(/^[^:]*? show minor differences on [^:]*?: /, "");
+        const clauses = splitClauses(body);
+        const byField = /* @__PURE__ */ new Map();
+        for (const clause of clauses) {
+          const field = clauseField(clause);
+          if (!byField.has(field)) byField.set(field, []);
+          byField.get(field).push(clause);
+        }
+        const name = primary?.creditor || "this account";
+        const derog = group.some(negativeAccount);
+        for (const [field, list] of byField) {
+          const detail = list.join("; ");
+          const base = {
+            tradelineId: finding.tradelineId,
+            tradelineIds: ids,
+            bureaus,
+            category: "cross",
+            facts: `${finding.facts || ""}`,
+            law: LAW_611
+          };
+          if (field === "possible payment history") {
+            continue;
+          }
+          if (field === "payment history") {
+            push(mk({
+              ...base,
+              id: `${id}:r-history`,
+              round: 1,
+              severity: derog ? "delete" : "correct",
+              rank: derog ? 90 : 60,
+              title: `${name}: bureaus report different payment-history codes`,
+              plain: `${detail}.`,
+              reason: "The same months are printed with different delinquency codes at different bureaus. At least one copy is wrong.",
+              demand: derog ? "Correct the payment history to the verified codes, or delete the account if it cannot be verified." : "Correct the payment history to the verified codes."
+            }));
+            continue;
+          }
+          if (field === "status" || field === "balance") {
+            continue;
+          }
+          if (field === "opened") {
+            const dates = list.flatMap((c) => c.match(/\d{4}-\d{2}-\d{2}/g) || []);
+            const far = dates.length >= 2 && Math.max(...dates.map((d) => monthsApart(d, dates[0]))) >= 2;
+            push(mk({
+              ...base,
+              id: `${id}:r-opened`,
+              round: far ? 1 : 2,
+              rank: far ? 55 : 30,
+              title: `${name}: date opened differs across bureaus`,
+              plain: `${detail}.`,
+              reason: far ? "The opening dates are months or years apart, so one bureau has the wrong date." : "The opening dates are close together; ask the bureau to verify the date.",
+              demand: "Correct the date opened to the verified date."
+            }));
+            continue;
+          }
+          if (field === "closed" || field === "last payment") {
+            const dates = list.flatMap((c) => c.match(/\d{4}-\d{2}-\d{2}/g) || []);
+            const crossMonth = dates.some((d) => dates.some((e) => !sameMonth(d, e)));
+            push(mk({
+              ...base,
+              id: `${id}:r-${field.replace(" ", "-")}`,
+              round: crossMonth ? 1 : 2,
+              rank: crossMonth ? 50 : 25,
+              title: `${name}: ${field === "closed" ? "date closed" : "date of last payment"} differs across bureaus`,
+              plain: `${detail}. Please verify which date is correct.`,
+              reason: crossMonth ? "The dates fall in different months." : "The dates are in the same month, often because one bureau reports month-level dates. Ask for verification.",
+              demand: `Please verify and correct the ${field === "closed" ? "date closed" : "date of last payment"}.`
+            }));
+            continue;
+          }
+          if (field === "closed limit") {
+            push(mk({
+              ...base,
+              id: `${id}:r-closed-limit`,
+              round: 2,
+              rank: 20,
+              title: `${name}: credit limit differs on a closed charge-off`,
+              plain: `${detail}. Please verify the credit limit.`,
+              reason: "A closed, charged-off account may show a revoked limit as $0. Ask for verification only.",
+              demand: "Please verify the credit limit reported for this account."
+            }));
+            continue;
+          }
+          push(mk({
+            ...base,
+            id: `${id}:r-${field.replace(/s+/g, "-")}`,
+            round: 1,
+            rank: 70,
+            title: `${name}: ${field} differs across bureaus`,
+            plain: `${detail}.`,
+            reason: "The same account shows different values at different bureaus.",
+            demand: "Correct the field to the verified value, or delete the account if it cannot be verified."
+          }));
+        }
+        const statusBalance = [...byField.get("status") || [], ...byField.get("balance") || []];
+        if (statusBalance.length) {
+          const detail = statusBalance.join("; ");
+          const noStatus = /no status/i.test(detail);
+          const esusu = group.some((t2) => canonicalCreditor(t2.creditor) === "esusu");
+          push(mk({
+            id: `${id}:r-status`,
+            tradelineId: finding.tradelineId,
+            tradelineIds: ids,
+            bureaus,
+            category: "cross",
+            round: 1,
+            rank: noStatus ? 100 : 65,
+            severity: derog && !esusu ? "delete" : "correct",
+            title: noStatus ? `${name}: one bureau shows no status and no balance while others report a charge-off` : esusu ? `${name}: Experian shows the account open while the other bureaus show it closed/transferred` : `${name}: status or balance differs across bureaus`,
+            plain: esusu ? `${detail}. Equifax heads the account Closed with Activity Designator Transfer/Sold; TransUnion says Transferred and closed; Experian says Open.` : `${detail}.`,
+            reason: noStatus ? "Experian prints no status, no balance, and no payment history for an account the other two bureaus report as a charge-off with a balance owed." : esusu ? "The account was transferred and closed, but one bureau still shows it open and has not updated it since." : "The same account shows a different status or balance at different bureaus.",
+            demand: noStatus ? "Verify this account and report its correct status and balance, or delete it if it cannot be verified." : esusu ? "Correct the account to show it closed/transferred, consistent with the other bureaus. Do not delete the positive history." : "Correct the status or balance to the verified value, or delete the account if it cannot be verified.",
+            facts: finding.facts || "",
+            law: LAW_611
+          }));
+        }
+        continue;
+      }
+      if (/:dofd-reage$/.test(id)) {
+        const t2 = tl(file, finding.tradelineId);
+        push(mk({
+          ...finding,
+          round: 2,
+          rank: 35,
+          mail: false,
+          confidence: "verify",
+          tradelineIds: [finding.tradelineId],
+          bureaus: t2 ? [t2.bureau] : [],
+          title: `${t2?.creditor || "Account"}: first-delinquency date vs earlier late month`,
+          plain: `${finding.plain} Other bureaus show current months after that earlier late, so the earlier late may have been cured. Please verify the date of first delinquency.`,
+          reason: "Possible, but the other bureaus show the earlier late followed by current months. Ask for verification.",
+          demand: "Please verify the date of first delinquency against the payment history."
+        }));
+        continue;
+      }
+      if (/:sold-and-paid-conflict$/.test(id)) {
+        const t2 = tl(file, finding.tradelineId);
+        const group = matchedGroup(file, t2);
+        push(mk({
+          ...finding,
+          round: 2,
+          rank: 40,
+          tradelineIds: group.map((g) => g.id),
+          bureaus: [...new Set(group.map((g) => g.bureau))],
+          reason: "The same account is described as sold/purchased by another lender and as paid in full. Confirm which is true, then ask for one consistent description.",
+          demand: "Please verify whether this account was paid in full and report one consistent status."
+        }));
+        continue;
+      }
+      if (/:ladder-/.test(id)) {
+        const t2 = tl(file, finding.tradelineId);
+        push(mk({
+          ...finding,
+          round: 2,
+          rank: 15,
+          tradelineIds: [finding.tradelineId],
+          bureaus: t2 ? [t2.bureau] : [],
+          plain: `${finding.plain} Please verify the payment history for these months.`,
+          reason: "A skipped delinquency step can be legitimate. Use only as support for a stronger item.",
+          demand: "Please verify the payment history for these months."
+        }));
+        continue;
+      }
+      if (/:last-pay-late$|:last-pay-nd$|:last-pay-missing-cell$/.test(id)) {
+        if (/:last-pay-nd$|:last-pay-missing-cell$/.test(id)) continue;
+        const t2 = tl(file, finding.tradelineId);
+        push(mk({
+          ...finding,
+          round: 2,
+          rank: 18,
+          tradelineIds: [finding.tradelineId],
+          bureaus: t2 ? [t2.bureau] : [],
+          reason: "A partial or late payment can post in a late month. Dispute only if your records show the payment brought the account current.",
+          demand: "Please verify the payment history for the month of the last payment."
+        }));
+        continue;
+      }
+      if (/:major-delinq-lag$/.test(id)) {
+        const t2 = tl(file, finding.tradelineId);
+        push(mk({
+          ...finding,
+          round: 2,
+          rank: 22,
+          tradelineIds: [finding.tradelineId],
+          bureaus: t2 ? [t2.bureau] : [],
+          reason: "The major-delinquency date is much later than the first charge-off month on the grid. The DOFD itself is consistent, so ask for verification.",
+          demand: "Please verify the Date Major Delinquency 1st Reported."
+        }));
+        continue;
+      }
+      if (/:stale-report$/.test(id)) {
+        const t2 = tl(file, finding.tradelineId);
+        const group = matchedGroup(file, t2);
+        const conflict = group.some((g) => g.bureau !== t2?.bureau && (g.isClosed || /transfer|sold|closed/i.test(`${g.status || ""} ${g.remarks || ""}`)));
+        if (conflict) continue;
+        push(mk({ ...finding, round: 2, rank: 10, tradelineIds: [finding.tradelineId], bureaus: t2 ? [t2.bureau] : [], reason: "A stale update date alone is weak." }));
+        continue;
+      }
+      if (/^personal:/.test(id)) {
+        push(mk({
+          ...finding,
+          round: 2,
+          rank: id === "personal:names" ? 12 : 14,
+          tradelineIds: [],
+          bureaus: [...new Set((file.reports || []).map((r) => r.bureau))],
+          reason: "Confirm which names and addresses are yours. Ask to remove only the ones that are not yours.",
+          demand: "Please verify each name and address, and remove any that is not mine."
+        }));
+        continue;
+      }
+      if (/double-balance|lates-after-co-extra|repeated-co|collection-metro2|dofd-missing|removal-without-dofd|unknown-code/.test(id)) {
+        continue;
+      }
+      const t = tl(file, finding.tradelineId);
+      const strong = finding.mail && finding.confidence !== "verify";
+      push(mk({
+        ...finding,
+        round: strong ? 1 : 2,
+        rank: strong ? (finding.pressure || 4) * 15 : 20,
+        mail: strong,
+        tradelineIds: finding.tradelineId ? [finding.tradelineId] : [],
+        bureaus: t ? [t.bureau] : [],
+        reason: finding.lawPlain || finding.title
+      }));
+    }
+    addRoundTwoExtras(file, out, push, coveredTradelines);
+    for (const item of out) {
+      if (item.round !== 1 && item.round !== 2) continue;
+      const ids = item.tradelineIds && item.tradelineIds.length ? item.tradelineIds : item.tradelineId ? [item.tradelineId] : [];
+      const accts = ids.map((id) => tl(file, id)).filter(Boolean);
+      if (!accts.length) continue;
+      const canon = canonicalCreditor(accts[0].creditor);
+      const sameName = latestReports(file).filter((t) => canonicalCreditor(t.creditor) === canon);
+      const distinct = new Set(sameName.map((t) => `${t.dateOpened || ""}|${t.isCollection ? t.originalCreditor || "" : ""}|${t.highBalance ?? ""}`));
+      if (distinct.size < 2) continue;
+      const a = accts[0];
+      const label = a.isCollection && a.originalCreditor ? `original creditor ${a.originalCreditor}` : [a.accountNumber && !/^X+$/i.test(a.accountNumber) ? `account ${a.accountNumber}` : "", a.dateOpened ? `opened ${a.dateOpened}` : ""].filter(Boolean).join(", ");
+      if (!label || item.title.includes(label)) continue;
+      const name = a.creditor;
+      item.title = item.title.startsWith(name) ? `${name} (${label})${item.title.slice(name.length)}` : `${item.title} (${name}, ${label})`;
+    }
+    for (const item of out) {
+      if (!item.facts) item.facts = item.plain || item.title;
+      if (!item.evidence) item.evidence = evidenceFor(file, item.tradelineIds || (item.tradelineId ? [item.tradelineId] : []));
+      if (item.round === 2 && item.law && item.law !== LAW_611) item.law = LAW_611;
+      if (item.round === 2 && item.demand && !/verify|confirm/i.test(item.demand)) {
+        item.demand = `Please verify: ${item.demand}`;
+      }
+    }
+    const rounds = out.filter((f) => f.round === 1 || f.round === 2).sort((a, b) => a.round - b.round || (b.rank || 0) - (a.rank || 0));
+    let r1 = 0;
+    let r2 = 0;
+    for (const item of rounds) {
+      if (item.round === 1) item.rankInRound = ++r1;
+      else item.rankInRound = ++r2;
+    }
+    return [...rounds, ...out.filter((f) => f.round !== 1 && f.round !== 2)];
+  }
+  function addRoundTwoExtras(file, out, push) {
+    const latest = latestReports(file);
+    const groups = /* @__PURE__ */ new Map();
+    for (const t of latest) {
+      const key = groupKey(t) + (canonicalCreditor(t.creditor) === "family support" ? "" : "");
+      if (!groups.has(canonicalCreditor(t.creditor) + "|" + (t.isCollection ? t.originalCreditor : "") + "|" + (canonicalCreditor(t.creditor) === "family support" ? "" : t.dateOpened || ""))) {
+        groups.set(canonicalCreditor(t.creditor) + "|" + (t.isCollection ? t.originalCreditor : "") + "|" + (canonicalCreditor(t.creditor) === "family support" ? "" : t.dateOpened || ""), []);
+      }
+      groups.get(canonicalCreditor(t.creditor) + "|" + (t.isCollection ? t.originalCreditor : "") + "|" + (canonicalCreditor(t.creditor) === "family support" ? "" : t.dateOpened || "")).push(t);
+    }
+    for (const group of groups.values()) {
+      if (new Set(group.map((t) => t.bureau)).size < 2) continue;
+      const withLimit = group.filter((t) => t.creditLimit != null);
+      const zero = withLimit.find((t) => t.creditLimit === 0);
+      const nonzero = withLimit.find((t) => t.creditLimit > 0);
+      if (zero && nonzero && group.some((t) => t.isChargeOff || t.isClosed)) {
+        const already = out.some((f) => /closed-limit/.test(f.id) && group.some((g) => g.id === f.tradelineId));
+        if (!already) {
+          push(mk({
+            id: `${group[0].id}:r2-closed-limit`,
+            tradelineId: group[0].id,
+            tradelineIds: group.map((g) => g.id),
+            bureaus: [...new Set(group.map((g) => g.bureau))],
+            category: "cross",
+            round: 2,
+            rank: 20,
+            title: `${group[0].creditor}: credit limit differs on a closed charge-off`,
+            plain: group.map((g) => `${bn(g.bureau)} limit ${g.creditLimit == null ? "not printed" : moneyText(g.creditLimit)}`).join("; ") + ". Please verify the credit limit.",
+            reason: "A closed, charged-off account may show a revoked limit as $0. Ask for verification only.",
+            demand: "Please verify the credit limit reported for this account.",
+            law: LAW_611
+          }));
+        }
+      }
+      const closed = group.filter((t) => t.dateClosed && t.bureau !== "experian");
+      if (closed.length >= 2) {
+        const diff = closed.some((a) => closed.some((b) => a.dateClosed !== b.dateClosed));
+        const already = out.some((f) => /r-closed$/.test(f.id) && group.some((g) => g.id === f.tradelineId));
+        if (diff && !already) {
+          const crossMonth = closed.some((a) => closed.some((b) => !sameMonth(a.dateClosed, b.dateClosed)));
+          push(mk({
+            id: `${group[0].id}:r2-closed-date`,
+            tradelineId: group[0].id,
+            tradelineIds: group.map((g) => g.id),
+            bureaus: [...new Set(group.map((g) => g.bureau))],
+            category: "cross",
+            round: crossMonth ? 1 : 2,
+            rank: crossMonth ? 50 : 24,
+            title: `${group[0].creditor}: date closed differs across bureaus`,
+            plain: closed.map((g) => `${bn(g.bureau)} closed ${g.dateClosed}`).join("; ") + ". Please verify which date is correct.",
+            reason: crossMonth ? "The closed dates fall in different months." : "The closed dates are in the same month. Ask for verification.",
+            demand: "Please verify and correct the date closed.",
+            law: LAW_611
+          }));
+        }
+      }
+    }
+    const debtBuyerSeen = /* @__PURE__ */ new Set();
+    for (const t of latest) {
+      if (!t.isCollection) continue;
+      const group = matchedGroup(file, t).filter((g) => g.isCollection);
+      const coded = group.filter((g) => /factoring|debt buyer/i.test(`${g.status || ""} ${g.remarks || ""} ${g.accountType || ""}`));
+      if (!coded.length) continue;
+      const key = `${canonicalCreditor(t.creditor)}|${String(t.originalCreditor || "").toLowerCase()}`;
+      if (debtBuyerSeen.has(key)) continue;
+      debtBuyerSeen.add(key);
+      const labels = coded.map((g) => `${bn(g.bureau)} "${g.accountType}"`).join("; ");
+      push(mk({
+        id: `${t.id}:r2-debt-buyer-coding`,
+        tradelineId: t.id,
+        tradelineIds: coded.map((g) => g.id),
+        bureaus: [...new Set(coded.map((g) => g.bureau))],
+        category: "status",
+        round: 2,
+        rank: 8,
+        title: `${t.creditor}${t.originalCreditor ? ` (original creditor ${t.originalCreditor})` : ""}: collection coded as debt buyer / factoring account`,
+        plain: `${t.creditor} collection${t.originalCreditor ? ` for ${t.originalCreditor}` : ""} is coded: ${labels}. These are normal labels for purchased debt. Please verify the account type and original creditor are reported correctly.`,
+        reason: "Standard coding for purchased debt. Weak on its own; verification only.",
+        demand: "Please verify the account type and original creditor for this collection.",
+        law: LAW_611
+      }));
+    }
+    for (const t of latest) {
+      if (isDeferredStudent(t) && t.balance != null && t.highBalance != null && t.balance > t.highBalance) {
+        push(mk({
+          id: `${t.id}:r2-deferred-student`,
+          tradelineId: t.id,
+          tradelineIds: [t.id],
+          bureaus: [t.bureau],
+          category: "math",
+          round: 2,
+          rank: 6,
+          title: `${t.creditor}: deferred student loan balance is above high credit`,
+          plain: `${t.creditor} (${bn(t.bureau)}, opened ${t.dateOpened || "unknown"}) shows balance ${moneyText(t.balance)} and high credit ${moneyText(t.highBalance)} while payment is deferred. Interest during deferment can raise the balance. Please verify the balance against the servicer's statement.`,
+          reason: "Deferred student loans commonly grow with interest. Verification only.",
+          demand: "Please verify the balance reported for this deferred student loan.",
+          law: LAW_611
+        }));
+      }
+      if (t.dateClosed && t.dateOfLastPayment && t.dateOfLastPayment > t.dateClosed && !negativeAccount(t)) {
+        push(mk({
+          id: `${t.id}:r2-paid-after-close`,
+          tradelineId: t.id,
+          tradelineIds: [t.id],
+          bureaus: [t.bureau],
+          category: "dates",
+          round: 2,
+          rank: 5,
+          title: `${t.creditor}: payment recorded after the closed date`,
+          plain: `${t.creditor} (${bn(t.bureau)}) closed ${t.dateClosed} and lists a last payment on ${t.dateOfLastPayment}. Paying down a closed account is normal. Please verify the closed date and last payment date.`,
+          reason: "Payments after closure are normal on closed accounts being paid down. Verification only.",
+          demand: "Please verify the date closed and date of last payment.",
+          law: LAW_611
+        }));
+      }
+    }
+    const seenGroups = /* @__PURE__ */ new Set();
+    for (const t of latest) {
+      if (!negativeAccount(t)) continue;
+      const history = sortedHistory(t.paymentHistory).filter((row) => !row.uncertain);
+      const coCount = history.filter((row) => row.code === "CO").length;
+      if (coCount < 6) continue;
+      const key = canonicalCreditor(t.creditor) + "|" + (t.isCollection ? t.originalCreditor || "" : "");
+      if (seenGroups.has(key)) continue;
+      seenGroups.add(key);
+      const group = matchedGroup(file, t).filter((g) => negativeAccount(g));
+      push(mk({
+        id: `${t.id}:r2-repeated-co`,
+        tradelineId: t.id,
+        tradelineIds: group.map((g) => g.id),
+        bureaus: [...new Set(group.map((g) => g.bureau))],
+        category: "reage",
+        round: 2,
+        rank: 9,
+        title: `${t.creditor}: charge-off or collection repeated month after month`,
+        plain: `${t.creditor} (${bn(t.bureau)}) shows the charge-off/collection code in ${coCount} months. Continuing to report an unpaid charge-off is normal. Please verify the date of first delinquency and the scheduled removal date have not moved later.`,
+        reason: "Repeated codes alone do not show re-aging. Verification only.",
+        demand: "Please verify the date of first delinquency and removal date for this account.",
+        law: LAW_611
+      }));
+    }
+  }
+
   // src/audit.mjs
   var LAW_DOFD2 = "15 U.S.C. \xA71681s-2(a)(5) \u2014 the furnisher must report the date of first delinquency used for the obsolescence clock.";
   var LAW_OBSOLETE2 = "15 U.S.C. \xA71681c(a)(4) and \xA71681c(c) \u2014 a collection or charge-off may not be reported for more than seven years after the 180-day period that starts on the date of first delinquency.";
@@ -29361,7 +29709,7 @@ Chester, PA 19016`,
     scanMultiMonth(file, add);
     scanPersonal(file, add);
     scanPublicRecords(file, add);
-    return findings2.sort((a, b) => b.pressure - a.pressure || String(a.severity).localeCompare(String(b.severity)));
+    return assignRounds(findings2, file);
   }
   function labelOf2(tradeline) {
     const report = tradeline.reportDate ? ` on the ${tradeline.reportDate} report` : "";
@@ -29840,6 +30188,7 @@ Chester, PA 19016`,
       group.sort((a, b) => (order[a.bureau] ?? 9) - (order[b.bureau] ?? 9));
       const materialClashes = [];
       const minorClashes = [];
+      const clashMeta = /* @__PURE__ */ new Map();
       let anyUncertainHistory = false;
       for (let i = 0; i < group.length; i += 1) {
         for (let j = i + 1; j < group.length; j += 1) {
@@ -30249,7 +30598,7 @@ Chester, PA 19016`,
   }
 
   // src/parsers/equifax.mjs
-  var MONTHS2 = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  var MONTHS3 = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   function isEquifaxReport(text) {
     const sample = String(text ?? "");
     return /equifax\.com|EFX-ACR|Date of 1st Delinquency|myEquifax/i.test(sample) && /Account Number:\s*\*/i.test(sample);
@@ -30371,10 +30720,10 @@ Chester, PA 19016`,
       if (!line || skipNoise(line) || /^Prepared for:?$/i.test(line) || /^Credit Accounts$/i.test(line)) continue;
       if (consumerName && clean(line).toUpperCase() === clean(consumerName).toUpperCase()) continue;
       if (/^Account Number:/i.test(line)) {
-        const heading2 = findCreditorBefore(slice, i, consumerName);
-        if (!current || heading2.creditor && current.creditor !== heading2.creditor || current.lines.some((item) => /^Account Number:/i.test(item))) {
+        const heading = findCreditorBefore(slice, i, consumerName);
+        if (!current || heading.creditor && current.creditor !== heading.creditor || current.lines.some((item) => /^Account Number:/i.test(item))) {
           push();
-          current = { creditor: heading2.creditor || "Unnamed account", headingClosed: heading2.headingClosed, lines: [] };
+          current = { creditor: heading.creditor || "Unnamed account", headingClosed: heading.headingClosed, lines: [] };
         }
         const reported = slice.slice(Math.max(0, i - 4), i).reverse().find((item) => /Date Reported:/i.test(item));
         if (reported) current.lines.push(reported);
@@ -30391,6 +30740,7 @@ Chester, PA 19016`,
     for (let i = accountIndex - 1; i >= Math.max(0, accountIndex - 10); i -= 1) {
       const line = lines[i];
       if (!line || skipNoise(line) || /^Prepared for:?$/i.test(line)) continue;
+      if (/^Confirmation\s*#/i.test(line) || /^Date:\s/i.test(line) || /Page \d+ of \d+/i.test(line)) continue;
       if (normConsumer && clean(line).toUpperCase() === normConsumer) continue;
       if (/Date Reported:/i.test(line) || /^(PO BOX|P\.?O\.?\s*BOX|\d|\(\d{3}\)|\d{3}-\d{4})/i.test(line)) continue;
       if (/^(Account Number|Loan\/Account Type|Date Opened|Payment History|Year |Narrative|Credit Accounts|This includes|installment loans|make sure accounts)/i.test(line)) continue;
@@ -30528,7 +30878,7 @@ Chester, PA 19016`,
     const headerIndex = window2.findIndex((row) => /^Year\b/.test(row.text) && /Jan/.test(row.text) && /Dec/.test(row.text));
     if (headerIndex < 0) return [];
     const header = window2[headerIndex];
-    const monthXs = MONTHS2.map((month) => {
+    const monthXs = MONTHS3.map((month) => {
       const part = header.parts.find((item) => item.str.trim() === month);
       return part ? part.x : null;
     });
@@ -30565,7 +30915,7 @@ Chester, PA 19016`,
     if (headerIndex < 0) return [];
     const header = blockLines[headerIndex];
     if (!/Year\s{2,}Jan|Jan\s{2,}Feb/.test(header)) return [];
-    const monthAt = MONTHS2.map((month) => header.indexOf(month));
+    const monthAt = MONTHS3.map((month) => header.indexOf(month));
     if (monthAt.some((index) => index < 0)) return [];
     const history = [];
     for (let i = headerIndex + 1; i < blockLines.length; i += 1) {
@@ -31306,7 +31656,8 @@ Chester, PA 19016`,
     if (/^(?:30|60|90|120|150|180)$/.test(t)) return t;
     if (/^(?:C|c)$/.test(t)) return "CO";
     if (t === "\xA9" || t === "\xAE") return meta.isCollection || meta.isChargeOff ? "CO" : "ND";
-    if (/^(?:ND|no|No|NO|wo|WO|CL|cL|as|Bi|p|h|ha|R|-|—|~|\.|\|)$/.test(t)) return "ND";
+    if (/^(?:ND|no|No|NO|wo|WO|CL|cL|as|Bi|p|h|ha|R|M|-|—|~|\.|\|)$/.test(t)) return "ND";
+    if (/^9[%&]$/.test(t)) return "90";
     const norm = normalizeHistoryCode(t, "experian");
     if (/^(OK|ND|CO|VS|\d{2,3})$/.test(norm)) return norm;
     return null;
@@ -31448,7 +31799,8 @@ Chester, PA 19016`,
       kind: incoming.kind,
       fileName: incoming.fileName || "",
       personal: incoming.personal || { names: [], addresses: [] },
-      publicRecords: incoming.publicRecords || []
+      publicRecords: incoming.publicRecords || [],
+      sourceText: incoming.rawText || ""
     }];
     const reportDates = reports.map((report) => report.reportDate).filter(Boolean).sort();
     return {
@@ -31834,7 +32186,8 @@ KIND: hard
     draft: null,
     status: "",
     letter: "",
-    letterTitle: ""
+    letterTitle: "",
+    round2Letters: false
   };
   function loadBay() {
     try {
@@ -31978,45 +32331,68 @@ ${ocrText}`;
     return box;
   }
   function findingsView(scan2) {
-    const high = scan2.filter((item) => item.confidence !== "verify");
-    const verify = scan2.filter((item) => item.confidence === "verify");
+    const round1 = scan2.filter((item) => item.round === 1);
+    const round2 = scan2.filter((item) => item.round === 2);
+    const checklist = scan2.filter((item) => item.round !== 1 && item.round !== 2);
     const box = el('<section class="grid"></section>');
-    box.append(el(`<div class="card"><h2>Findings</h2><p>${high.length} high-confidence flags. ${verify.length} verify-with-your-records items. Every flag quotes the parsed fields.</p></div>`));
-    for (const item of high) box.append(findingCard(item, "high"));
-    if (verify.length) box.append(el("<h2>Verify with your records</h2>"));
-    for (const item of verify) box.append(findingCard(item, "verify"));
+    box.append(el(`<div class="card"><h2>Findings</h2><p>Round 1 (Dispute now): ${round1.length}. Round 2 (Later, weaker \u2014 after Round 1): ${round2.length}. Each round is ranked strongest first. Every flag quotes the parsed fields.</p></div>`));
+    box.append(el(`<h2>Round 1 \u2014 Dispute now</h2>`));
+    if (!round1.length) box.append(el('<p class="muted">No Round 1 items.</p>'));
+    for (const item of round1) box.append(findingCard(item, "high"));
+    box.append(el(`<h2>Round 2 \u2014 Later, weaker (after Round 1)</h2><p class="muted">Verification requests to use after the Round 1 disputes are handled.</p>`));
+    if (!round2.length) box.append(el('<p class="muted">No Round 2 items.</p>'));
+    for (const item of round2) box.append(findingCard(item, "verify"));
+    if (checklist.length) box.append(el("<h2>Confirm for yourself</h2>"));
+    for (const item of checklist) box.append(findingCard(item, "verify"));
     if (!scan2.length) box.append(el('<p class="muted">No contradictions in the bay yet.</p>'));
     return box;
   }
   function findingCard(item, kind) {
-    return el(`<article class="card finding ${kind}"><h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(item.plain)}</p><p class="small muted">${escapeHtml(item.facts || "")}</p><p class="small">${escapeHtml(item.law || "")}</p></article>`);
+    const rank = item.rankInRound ? `<p class="small"><strong>#${item.rankInRound} in Round ${item.round}</strong></p>` : "";
+    const reason = item.reason ? `<p class="small">Why: ${escapeHtml(item.reason)}</p>` : "";
+    const evidence = item.evidence ? `<p class="small">Evidence: ${escapeHtml(item.evidence)}</p>` : "";
+    const demand = item.demand ? `<p class="small">Request: ${escapeHtml(item.demand)}</p>` : "";
+    return el(`<article class="card finding ${kind}">${rank}<h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(item.plain)}</p>${reason}${evidence}${demand}<p class="small muted">${escapeHtml(item.facts || "")}</p><p class="small">${escapeHtml(item.law || "")}</p></article>`);
   }
   function lettersView(file, scan2) {
     const box = el('<section class="grid"></section>');
-    const mail = scan2.filter((item) => item.mail && item.confidence !== "verify");
-    box.append(el(`<div class="card"><p>Letters quote only high-confidence contradictions. Holds and verify-first items stay out.</p><div class="row" id="letter-actions"></div></div>`));
+    const round1 = scan2.filter((item) => item.round === 1);
+    const round2 = scan2.filter((item) => item.round === 2);
+    box.append(el(`<div class="card"><p>Round 1 letters list the ${round1.length} Round 1 item(s). Round 2 letters (${round2.length} verification item(s)) are written only if you choose Round 2.</p><div class="row" id="letter-actions"></div><div class="row" id="round2-actions"></div></div>`));
     const actions = box.querySelector("#letter-actions");
+    const today = () => (/* @__PURE__ */ new Date()).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
     for (const bureau of ["equifax", "experian", "transunion"]) {
-      const button = el(`<button type="button">${bureau} letter</button>`);
+      const button = el(`<button type="button">Round 1 ${bureau} letter</button>`);
       button.onclick = () => {
-        state.letter = bureauLetter(file, bureau, scan2, file.tradelines, (/* @__PURE__ */ new Date()).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }));
-        state.letterTitle = `${bureau} dispute`;
+        state.letter = roundLetter(file, bureau, scan2, 1, today());
+        state.letterTitle = `Round 1 ${bureau} dispute`;
         render();
       };
       actions.append(button);
     }
-    const packetBtn = el('<button type="button" class="line">Write the packet</button>');
-    packetBtn.onclick = () => {
-      state.letter = packet(file, scan2, (/* @__PURE__ */ new Date()).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }));
-      state.letterTitle = "packet";
+    const r2 = box.querySelector("#round2-actions");
+    const toggle = el(`<button type="button" class="line">${state.round2Letters ? "Hide Round 2 letters" : "Choose Round 2 (after Round 1)"}</button>`);
+    toggle.onclick = () => {
+      state.round2Letters = !state.round2Letters;
       render();
     };
-    actions.append(packetBtn);
+    r2.append(toggle);
+    if (state.round2Letters) {
+      for (const bureau of ["equifax", "experian", "transunion"]) {
+        const button = el(`<button type="button">Round 2 ${bureau} letter</button>`);
+        button.onclick = () => {
+          state.letter = roundLetter(file, bureau, scan2, 2, today());
+          state.letterTitle = `Round 2 ${bureau} verification`;
+          render();
+        };
+        r2.append(button);
+      }
+    }
     if (state.letter) {
       const sheet = el(`<article class="card" id="letter-sheet">${escapeHtml(state.letter)}</article>`);
       box.append(sheet);
     }
-    if (!mail.length) box.append(el('<p class="muted">No mailable high-confidence points yet.</p>'));
+    if (!round1.length) box.append(el('<p class="muted">No Round 1 items yet.</p>'));
     return box;
   }
   function clockView(file) {

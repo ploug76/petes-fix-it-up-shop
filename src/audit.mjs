@@ -13,6 +13,7 @@ import {
   uncuredChainStart,
 } from './engine.mjs';
 import { CHARGE_OFF_RE } from './parsers/common.mjs';
+import { assignRounds } from './rounds.mjs';
 
 const LAW_DOFD = '15 U.S.C. §1681s-2(a)(5) — the furnisher must report the date of first delinquency used for the obsolescence clock.';
 const LAW_OBSOLETE = '15 U.S.C. §1681c(a)(4) and §1681c(c) — a collection or charge-off may not be reported for more than seven years after the 180-day period that starts on the date of first delinquency.';
@@ -55,7 +56,8 @@ export function scanFile(file) {
   scanPersonal(file, add);
   scanPublicRecords(file, add);
 
-  return findings.sort((a, b) => b.pressure - a.pressure || String(a.severity).localeCompare(String(b.severity)));
+  // assignRounds returns Round 1 (strongest first), then Round 2 (strongest first), then checklists.
+  return assignRounds(findings, file);
 }
 
 function labelOf(tradeline) {
@@ -569,6 +571,7 @@ function scanCrossBureau(file, add) {
 
     const materialClashes = [];
     const minorClashes = [];
+    const clashMeta = new Map();
     let anyUncertainHistory = false;
 
     for (let i = 0; i < group.length; i += 1) {

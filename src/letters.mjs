@@ -550,3 +550,71 @@ export function packet(file, findings, dateLine) {
   }
   return parts.join('\n');
 }
+
+/**
+ * Round letters. Round 1 letters list the Round 1 items for one bureau.
+ * Round 2 letters are verification requests and are only written when the user
+ * chooses Round 2.
+ */
+function roundItemsForBureau(file, bureau, findings, round) {
+  const list = file.tradelines || [];
+  return findings.filter((finding) => {
+    if (finding.round !== round) return false;
+    const ids = finding.tradelineIds && finding.tradelineIds.length ? finding.tradelineIds : (finding.tradelineId ? [finding.tradelineId] : []);
+    if (!ids.length) return (finding.bureaus || []).includes(bureau);
+    return ids.some((id) => list.some((tradeline) => tradeline.id === id && tradeline.bureau === bureau));
+  });
+}
+
+function roundItemBlock(file, finding, index, round) {
+  const list = file.tradelines || [];
+  const ids = finding.tradelineIds && finding.tradelineIds.length ? finding.tradelineIds : (finding.tradelineId ? [finding.tradelineId] : []);
+  const accounts = ids.map((id) => list.find((t) => t.id === id)).filter(Boolean);
+  const lines = [`${index}. ${finding.title}`];
+  for (const account of accounts) {
+    lines.push(`   ${bureauName(account.bureau)}: ${account.creditor}${account.accountNumber ? `, account ${account.accountNumber}` : ''}${account.dateOpened ? `, opened ${formatDate(account.dateOpened)}` : ''}`);
+  }
+  lines.push(`   What the reports show: ${finding.plain}`);
+  if (finding.evidence) lines.push(`   Where: ${finding.evidence}`);
+  lines.push(`   Request: ${round === 2 ? (finding.demand || 'Please verify this information.') : (finding.demand || 'Correct this information, or delete it if it cannot be verified.')}`);
+  return lines.join('\n');
+}
+
+export function roundLetter(file, bureau, findings, round, dateLine) {
+  const items = roundItemsForBureau(file, bureau, findings, round);
+  const head = [
+    dateLine,
+    '',
+    file.consumerName || '[Your full name]',
+    '[Your current mailing address]',
+    '[City, State ZIP]',
+    '[Last four of SSN, optional]',
+    '',
+    BUREAU_ADDRESS[bureau] || BUREAU_ADDRESS.unknown,
+    '',
+    `To whom it may concern at ${bureauName(bureau)}:`,
+    '',
+  ];
+  if (!items.length) {
+    return [...head, `NOTHING TO MAIL FOR ROUND ${round}`, '', `No Round ${round} items are addressed to ${bureauName(bureau)}. Do not send this.`, ''].join('\n');
+  }
+  const intro = round === 1
+    ? `Under 15 U.S.C. §1681i, I dispute the items below. Each one is a difference or omission printed on my credit reports. Please investigate each item and correct it, or delete it if it cannot be verified.`
+    : `Under 15 U.S.C. §1681i, I ask you to verify the items below. Please check each one and correct anything that is not accurate or complete, or delete it if it cannot be verified.`;
+  return [
+    ...head,
+    round === 1 ? 'Re: Dispute of inaccurate or incomplete credit information (Round 1)' : 'Re: Request to verify credit information (Round 2)',
+    `Report date used: ${formatDate(file.reportDate)}`,
+    '',
+    intro,
+    '',
+    ...items.map((finding, index) => roundItemBlock(file, finding, index + 1, round)),
+    '',
+    'Please finish the investigation within the time allowed by §1681i(a)(1). If any item is inaccurate, incomplete, or cannot be verified, delete it or correct it under §1681i(a)(5)(A). Please send me the results and an updated copy of my report.',
+    '',
+    'Sincerely,',
+    '',
+    file.consumerName || '[Your full name]',
+    '',
+  ].join('\n');
+}

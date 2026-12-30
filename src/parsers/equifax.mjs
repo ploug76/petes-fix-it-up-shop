@@ -172,6 +172,8 @@ function findCreditorBefore(lines, accountIndex, consumerName = '') {
   for (let i = accountIndex - 1; i >= Math.max(0, accountIndex - 10); i -= 1) {
     const line = lines[i];
     if (!line || skipNoise(line) || /^Prepared for:?$/i.test(line)) continue;
+    // Page headers/footers can sit between an account heading and its Account Number line
+    if (/^Confirmation\s*#/i.test(line) || /^Date:\s/i.test(line) || /Page \d+ of \d+/i.test(line)) continue;
     if (normConsumer && clean(line).toUpperCase() === normConsumer) continue;
     if (/Date Reported:/i.test(line) || /^(PO BOX|P\.?O\.?\s*BOX|\d|\(\d{3}\)|\d{3}-\d{4})/i.test(line)) continue;
     if (/^(Account Number|Loan\/Account Type|Date Opened|Payment History|Year |Narrative|Credit Accounts|This includes|installment loans|make sure accounts)/i.test(line)) continue;

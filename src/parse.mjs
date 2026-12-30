@@ -62,6 +62,7 @@ export function mergeParsedReports(existing, incoming, mode = 'add') {
     fileName: incoming.fileName || '',
     personal: incoming.personal || { names: [], addresses: [] },
     publicRecords: incoming.publicRecords || [],
+    sourceText: incoming.rawText || '',
   }];
   const reportDates = reports.map((report) => report.reportDate).filter(Boolean).sort();
   return {
