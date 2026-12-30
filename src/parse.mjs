@@ -91,9 +91,12 @@ export function emptyBay() {
   };
 }
 
-function mergePersonal(left = { names: [], addresses: [] }, right = { names: [], addresses: [] }) {
+function mergePersonal(left = { names: [], addresses: [], employers: [] }, right = { names: [], addresses: [], employers: [] }) {
   return {
     names: [...new Set([...(left.names || []), ...(right.names || [])])],
     addresses: [...new Set([...(left.addresses || []), ...(right.addresses || [])])],
+    employers: [...new Set([...(left.employers || []), ...(right.employers || [])])],
+    dob: right.dob || left.dob || null,
+    ssn: right.ssn || left.ssn || null,
   };
 }

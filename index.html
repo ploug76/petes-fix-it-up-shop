@@ -27951,10 +27951,12 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
   function firstLadderJump(history) {
     const rows = sortedHistory(history);
     for (let index = 1; index < rows.length; index += 1) {
+      if (rows[index - 1].uncertain || rows[index].uncertain) continue;
       const previous = severity(rows[index - 1].code);
       const next = severity(rows[index].code);
       if (previous == null || next == null) continue;
       if (rows[index - 1].code === "ND" || rows[index].code === "ND") continue;
+      if (rows[index].code === "CO") continue;
       if (next > previous + 1 && monthGap(rows[index - 1].ym, rows[index].ym) === 1) {
         return { from: rows[index - 1], to: rows[index] };
       }
@@ -27968,20 +27970,21 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
   }
   function statusClass(status) {
     const text = String(status ?? "").toLowerCase();
-    if (/charge[\s-]?off|charged off|bad debt|profit and loss/.test(text)) return "chargeoff";
+    if (/charge[\s-]?off|charged off|bad debt|profit and loss|written off/.test(text)) return "chargeoff";
     if (/collection/.test(text)) return "collection";
     if (/transfer|sold|purchased by/.test(text)) return "transferred";
-    if (/\b(30|60|90|120|150|180)\b|past due|delinq|late/.test(text)) return "late";
-    if (/pays as agreed|paid as agreed|never late|in good standing|satisfactory|as agreed|current/.test(text)) return "current";
+    if (/\b(30|60|90|120|150|180)\s*(?:days?|dpd|past due|late)\b|past due|delinq/.test(text)) return "late";
+    if (/never late|pays as agreed|paid as agreed|in good standing|satisfactory|as agreed|current/.test(text)) return "current";
+    if (/\blate\b/.test(text)) return "late";
     if (/paid/.test(text) || /closed/.test(text)) return "closed";
     return "unknown";
   }
   function isNegative(tradeline) {
-    const text = `${tradeline.status} ${tradeline.accountType} ${tradeline.remarks}`.toLowerCase();
-    if (/charge[\s-]?off|collect|delinq|past due|late|repossess|foreclos|profit and loss|bad debt|bankrupt/.test(text)) return true;
+    const text = `${tradeline.status} ${tradeline.accountType} ${tradeline.remarks}`.toLowerCase().replace(/never\s+late/g, "").replace(/\$0(?:\.00)?\s*past\s+due|past\s+due[:\s]*\$0(?:\.00)?/g, "");
+    if (/\bcharge[\s-]?off\b|\bcharged[\s-]?off\b|\bwritten[\s-]?off\b|\bcollect(?:ion)?\b|\bdelinq|\bpast due\b|\blate\b|repossess|foreclos|profit and loss|bad debt|bankrupt/.test(text)) return true;
     if (tradeline.isChargeOff || tradeline.isCollection || tradeline.dischargedBankruptcy) return true;
     if ((tradeline.pastDue ?? 0) > 0) return true;
-    return tradeline.paymentHistory.some((row) => (severity(row.code) ?? 0) >= 1);
+    return tradeline.paymentHistory.some((row) => !row.uncertain && (severity(row.code) ?? 0) >= 1);
   }
   function stamp(finding) {
     return { ...finding, mail: finding.mail ?? finding.severity !== "watch" };
@@ -27989,13 +27992,55 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
   function labelOf(tradeline) {
     return `${tradeline.creditor || "Unnamed account"} (${bureauName(tradeline.bureau)})`;
   }
+  var GENERIC_CREDITOR_TOKENS = /* @__PURE__ */ new Set([
+    "credit",
+    "card",
+    "bank",
+    "financial",
+    "services",
+    "service",
+    "account",
+    "capital",
+    "first",
+    "national",
+    "federal",
+    "loan",
+    "loans",
+    "corp",
+    "inc",
+    "llc",
+    "company",
+    "system",
+    "systems",
+    "group",
+    "usa",
+    "na",
+    "cr",
+    "un",
+    "union",
+    "trust",
+    "funding",
+    "management",
+    "recovery",
+    "solutions",
+    "retail"
+  ]);
+  function distinctiveTokens(name) {
+    return normalizeName(name).split(/\s+/).filter((t) => t.length >= 3 && !GENERIC_CREDITOR_TOKENS.has(t));
+  }
   function debtsLinked(left, right) {
     if (!left || !right || left.id === right.id) return false;
     const key = accountKey(left);
     if (key && key === accountKey(right)) return true;
     const original = normalizeName(left.originalCreditor);
     const creditor = normalizeName(right.creditor);
-    return Boolean(original && creditor && (original === creditor || creditor.includes(original) || original.includes(creditor)));
+    if (!original || !creditor) return false;
+    if (original === creditor) return true;
+    const origTokens = distinctiveTokens(original);
+    const credTokens = distinctiveTokens(creditor);
+    if (!origTokens.length || !credTokens.length) return false;
+    const shared = origTokens.filter((t) => credTokens.includes(t));
+    return shared.length >= 2 || shared.length === 1 && origTokens.length === 1 && credTokens.length === 1;
   }
   function linkedDebt(left, right) {
     return debtsLinked(left, right) || debtsLinked(right, left);
@@ -28029,36 +28074,25 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
     const derogatory = tradeline.isChargeOff || tradeline.isCollection || tradeline.dischargedBankruptcy || kind === "chargeoff" || kind === "collection";
     const collection = tradeline.isCollection || kind === "collection";
     if (negative && !dofd && derogatory) {
-      add({
-        id: `${id}:dofd-missing`,
-        tradelineId: id,
-        inquiryId: null,
-        severity: "delete",
-        pressure: 5,
-        category: "missing",
-        title: "No date of first delinquency",
-        plain: `${name} is negative and does not show the date the seven-year clock starts from.`,
-        facts: "Date of first delinquency is blank on a charged-off, collection, or otherwise delinquent tradeline.",
-        law: LAW_DOFD,
-        lawPlain: "Without that date, nobody can tell whether the item is too old to report. An incomplete derogatory item is unverifiable.",
-        demand: "Delete the tradeline unless the furnisher reports the original date of first delinquency and it matches the payment grid."
-      });
-    } else if (negative && !dofd) {
-      add({
-        id: `${id}:dofd-missing`,
-        tradelineId: id,
-        inquiryId: null,
-        severity: "watch",
-        pressure: 1,
-        category: "missing",
-        title: "No first-delinquency date on a late account",
-        plain: `${name} is late and does not print a first-delinquency date. That date is required once an account is charged off or placed for collection. It is often absent on a plain late.`,
-        facts: "Date of first delinquency is blank. The tradeline is not a charge-off or a collection.",
-        law: LAW_DOFD,
-        lawPlain: "Do not mail a letter that only says this date is missing. Pair it with a real contradiction, or wait until the account is a charge-off or a collection.",
-        demand: "Do not mail this point by itself.",
-        mail: false
-      });
+      const omitsDofdLayout = tradeline.bureau === "transunion" || tradeline.bureau === "experian";
+      if (!omitsDofdLayout) {
+        add({
+          id: `${id}:dofd-missing`,
+          tradelineId: id,
+          inquiryId: null,
+          severity: "delete",
+          confidence: "high",
+          mail: true,
+          pressure: 5,
+          category: "missing",
+          title: "No date of first delinquency",
+          plain: `${name} is a charge-off or collection and does not show the date the seven-year clock starts from.`,
+          facts: "Date of first delinquency is blank on a charged-off or collection tradeline.",
+          law: LAW_DOFD,
+          lawPlain: "Without that date, nobody can tell whether the item is too old to report.",
+          demand: "Delete or correct the tradeline so it reports the original date of first delinquency matching the payment grid."
+        });
+      }
     }
     if (dofd && chainStart) {
       const dofdMonth = monthKey(dofd);
@@ -28146,13 +28180,16 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
         demand: "Delete the tradeline."
       });
     }
-    if (lastPayment && closed && lastPayment.getTime() > closed.getTime()) {
+    const closedPaydownNormal = /credit card|revolving|charge account|financial counseling|paid/i.test(`${tradeline.accountType} ${tradeline.remarks} ${tradeline.status}`);
+    if (lastPayment && closed && lastPayment.getTime() > closed.getTime() && !closedPaydownNormal) {
       add({
         id: `${id}:paid-after-close`,
         tradelineId: id,
         inquiryId: null,
-        severity: "delete",
-        pressure: 4,
+        severity: "watch",
+        confidence: "verify",
+        mail: false,
+        pressure: 2,
         category: "dates",
         title: "Payment date is after the account closed",
         plain: `${name} shows a last payment on ${formatLong(lastPayment)}, which is after the close date of ${formatLong(closed)}.`,
@@ -28196,60 +28233,32 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
     }
     if (lastPayment) {
       const payMonth = monthKey(lastPayment);
-      const cell = history.find((row) => row.ym === payMonth);
+      const cell = history.find((row) => row.ym === payMonth && !row.uncertain);
       if (cell) {
         const level = severity(cell.code);
-        if (cell.code === "ND" || cell.code === "") {
-          add({
-            id: `${id}:last-pay-nd`,
-            tradelineId: id,
-            inquiryId: null,
-            severity: "correct",
-            pressure: 3,
-            category: "dates",
-            title: "Payment month is blank on the grid",
-            plain: `${name} gives ${formatLong(lastPayment)} as the last payment, but that month is coded no-data.`,
-            facts: `${payMonth} is coded ${cell.code || "blank"}.`,
-            law: LAW_ACCURACY,
-            lawPlain: "A reported payment has to appear in the payment history for that month.",
-            demand: "Correct the grid or delete the last-payment date. If both cannot be made true, delete the tradeline."
-          });
-        } else if (level != null && level >= 1) {
+        if (level != null && level >= 1) {
           add({
             id: `${id}:last-pay-late`,
             tradelineId: id,
             inquiryId: null,
-            severity: "delete",
-            pressure: 5,
+            severity: "watch",
+            confidence: "verify",
+            mail: false,
+            pressure: 2,
             category: "dates",
-            title: "Payment date lands on a late or charge-off month",
-            plain: `${name} says a payment was made ${formatLong(lastPayment)}, but ${payMonth} is coded ${cell.code}, not a payment received.`,
+            title: "Payment date lands on a late or charge-off month (check statement)",
+            plain: `${name} lists a last payment on ${formatLong(lastPayment)}, while ${payMonth} is coded ${cell.code}. A partial or late payment can legitimately post in a delinquent month; confirm against your statement before disputing.`,
             facts: `Date of last payment ${formatLong(lastPayment)} falls in ${payMonth}, coded ${cell.code}.`,
             law: `${LAW_ACCURACY} ${LAW_FURNISH}`,
-            lawPlain: "This is the date-versus-grid break. The furnisher cannot verify both fields. Section 611 requires the bureau to delete what it cannot verify.",
-            demand: "Delete the tradeline unless the furnisher produces one payment history in which that month shows the payment they claim."
+            lawPlain: "Verify whether you made a full on-time payment that month. If you did, dispute the late code with proof of payment.",
+            demand: "Confirm against your payment record before mailing."
           });
         }
-      } else if (historyContainsMonth(tradeline.paymentHistory, payMonth)) {
-        add({
-          id: `${id}:last-pay-missing-cell`,
-          tradelineId: id,
-          inquiryId: null,
-          severity: "correct",
-          pressure: 3,
-          category: "dates",
-          title: "Payment month is missing from the grid",
-          plain: `${name} reports a last payment in ${payMonth}, inside the history window, with no cell for that month.`,
-          facts: `Last payment ${formatLong(lastPayment)} has no matching history month.`,
-          law: LAW_ACCURACY,
-          lawPlain: "A missing month in the middle of a reported history is an incomplete file.",
-          demand: "Complete the month or delete the tradeline."
-        });
       }
     }
     if (opened && !collection) {
       const openMonth = monthKey(opened);
-      const early = history.filter((row) => row.ym < openMonth && row.code && row.code !== "ND");
+      const early = history.filter((row) => !row.uncertain && row.ym < openMonth && row.code && row.code !== "ND");
       if (early.length > 0) {
         add({
           id: `${id}:history-before-open`,
@@ -28273,15 +28282,17 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
         id: `${id}:ladder-${jump.to.ym}`,
         tradelineId: id,
         inquiryId: null,
-        severity: "delete",
-        pressure: 4,
+        severity: "watch",
+        confidence: "verify",
+        mail: false,
+        pressure: 2,
         category: "dates",
-        title: "Delinquency skips a month on the grid",
-        plain: `${name} jumps from ${jump.from.code} in ${jump.from.ym} to ${jump.to.code} in ${jump.to.ym}. A past-due account ages one bucket at a time.`,
+        title: "Delinquency jumps more than one 30-day step on the grid",
+        plain: `${name} moves from ${jump.from.code} in ${jump.from.ym} to ${jump.to.code} in ${jump.to.ym}. Confirm against your statements or pair with a DOFD or cross-bureau conflict.`,
         facts: `${jump.from.ym}:${jump.from.code} then ${jump.to.ym}:${jump.to.code}.`,
-        law: `${LAW_ACCURACY} Industry Metro 2 payment history must age 30 days at a time.`,
-        lawPlain: "Skipping from current to 90, or 30 to 120, means the history was edited or mis-coded. A furnisher that cannot show the missing months has an incomplete file.",
-        demand: "Delete the tradeline unless the missing severity months are produced and they still match the other dates."
+        law: LAW_ACCURACY,
+        lawPlain: "An unexpected jump in delinquency severity can point to a reporting error, especially if another bureau shows a different sequence.",
+        demand: "Use as supporting evidence alongside a verified date or cross-bureau discrepancy."
       });
     }
     for (const row of history) {
@@ -28327,7 +28338,7 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
       }
     }
     const newest = newestCoded(tradeline.paymentHistory);
-    if (kind === "current" && newest && (severity(newest.code) ?? 0) >= 1) {
+    if (kind === "current" && newest && !newest.uncertain && (severity(newest.code) ?? 0) >= 1) {
       add({
         id: `${id}:current-but-late`,
         tradelineId: id,
@@ -28391,7 +28402,8 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
         demand: "Delete the tradeline or correct both numbers so the past-due amount is less than or equal to the balance."
       });
     }
-    if (tradeline.balance != null && tradeline.balance > 0) {
+    const isDeferredStudentLoan = /student|education|aidvantage|navient|nelnet|mohela|fedloan|deferred|forbearance/i.test(`${tradeline.creditor} ${tradeline.accountType} ${tradeline.remarks}`) && !derogatory && (tradeline.pastDue ?? 0) === 0;
+    if (tradeline.balance != null && tradeline.balance > 0 && !isDeferredStudentLoan) {
       const cap = Math.max(tradeline.highBalance ?? 0, tradeline.creditLimit ?? 0);
       if (cap > 0 && tradeline.balance > cap + Math.max(50, cap * 0.1)) {
         add({
@@ -28500,7 +28512,7 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
         });
       }
     }
-    if (reported && reportDate && !closed && kind !== "chargeoff" && kind !== "collection" && reportDate.getTime() - reported.getTime() > 10368e6) {
+    if (reported && reportDate && !closed && !tradeline.isClosed && kind !== "chargeoff" && kind !== "collection" && reportDate.getTime() - reported.getTime() > 10368e6) {
       add({
         id: `${id}:stale-report`,
         tradelineId: id,
@@ -28565,7 +28577,10 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
       if (!key || key !== accountKey(other)) continue;
       if (tradeline.bureau === other.bureau) {
         const otherOpened = parseDate(other.dateOpened);
-        if (opened && otherOpened && monthKey(opened) !== monthKey(otherOpened)) continue;
+        if (opened && otherOpened && toIso(opened) !== toIso(otherOpened)) continue;
+        const masked = /[*X]/i.test(`${tradeline.accountNumber} ${other.accountNumber}`);
+        if (masked && tradeline.highBalance != null && other.highBalance != null && Math.abs(tradeline.highBalance - other.highBalance) > 50) continue;
+        if (masked && tradeline.balance != null && other.balance != null && Math.abs(tradeline.balance - other.balance) > 50) continue;
         for (const side of [tradeline, other]) {
           add({
             id: `${side.id}:duplicate-${tradeline.id}-${other.id}`,
@@ -28580,44 +28595,6 @@ globalThis.PETE_OCR_ASSETS = {"worker":"(() => {\n  const LANG_B64 = \"H4sICDJv4
             law: LAW_ACCURACY,
             lawPlain: "One debt, one tradeline. A double entry double-counts the harm.",
             demand: "Delete the duplicate. Keep at most one tradeline, and only if its dates agree."
-          });
-        }
-      }
-      const clashes = [];
-      if (tradeline.balance != null && other.balance != null) {
-        const gap = Math.abs(tradeline.balance - other.balance);
-        const scale = Math.max(Math.abs(tradeline.balance), Math.abs(other.balance), 1);
-        if (gap > Math.max(50, scale * 0.05)) clashes.push(`balance ${money(tradeline.balance)} versus ${money(other.balance)}`);
-      }
-      const dofdMonth = dofd ? monthKey(dofd) : null;
-      const otherDofd = parseDate(other.dofd);
-      if (dofdMonth && otherDofd && dofdMonth !== monthKey(otherDofd)) clashes.push(`first delinquency ${dofdMonth} versus ${monthKey(otherDofd)}`);
-      if (opened && parseDate(other.dateOpened) && monthKey(opened) !== monthKey(parseDate(other.dateOpened))) {
-        clashes.push(`opened ${monthKey(opened)} versus ${monthKey(parseDate(other.dateOpened))}`);
-      }
-      if (lastPayment && parseDate(other.dateOfLastPayment) && monthKey(lastPayment) !== monthKey(parseDate(other.dateOfLastPayment))) {
-        clashes.push(`last payment ${monthKey(lastPayment)} versus ${monthKey(parseDate(other.dateOfLastPayment))}`);
-      }
-      if (kind !== "unknown" && statusClass(other.status) !== "unknown" && kind !== statusClass(other.status)) {
-        clashes.push(`status \u201C${tradeline.status}\u201D versus \u201C${other.status}\u201D`);
-      }
-      if (clashes.length > 0 && tradeline.bureau !== other.bureau) {
-        const facts = `Account ending ${last4(tradeline.accountNumber)}. ${clashes.join("; ")}.`;
-        for (const side of [tradeline, other]) {
-          const opposite = side.id === tradeline.id ? other : tradeline;
-          add({
-            id: `${side.id}:cross-${tradeline.id}-${other.id}`,
-            tradelineId: side.id,
-            inquiryId: null,
-            severity: "delete",
-            pressure: 5,
-            category: "cross",
-            title: "Bureaus disagree on the same account",
-            plain: `${bureauName(side.bureau)} and ${bureauName(opposite.bureau)} do not match on ${side.creditor}: ${clashes.join("; ")}.`,
-            facts,
-            law: `${LAW_ACCURACY} ${LAW_DELETE}`,
-            lawPlain: "The same furnisher file cannot be two different balances or two different first-delinquency dates. At least one bureau is inaccurate. Each bureau must delete the copy it cannot reconcile to a single set of fields.",
-            demand: "Delete this bureau's tradeline unless it is corrected to one set of facts that also matches the payment grid. Quote the other bureau's figures so a 'verified' response cannot ignore the conflict."
           });
         }
       }
@@ -29222,605 +29199,6 @@ Chester, PA 19016`,
     return parts.join("\n");
   }
 
-  // src/audit.mjs
-  var LAW_DOFD2 = "15 U.S.C. \xA71681s-2(a)(5) \u2014 the furnisher must report the date of first delinquency used for the obsolescence clock.";
-  var LAW_OBSOLETE2 = "15 U.S.C. \xA71681c(a)(4) and \xA71681c(c) \u2014 a collection or charge-off may not be reported for more than seven years after the 180-day period that starts on the date of first delinquency.";
-  var LAW_ACCURACY2 = "15 U.S.C. \xA71681e(b) \u2014 a bureau must follow reasonable procedures to assure maximum possible accuracy.";
-  var LAW_REINSERT = "15 U.S.C. \xA71681i(a)(5)(B) \u2014 a deleted item may not be reinserted unless the furnisher certifies it is complete and accurate, and the consumer is notified.";
-  var LAW_FDCPA = "15 U.S.C. \xA71692e(8) \u2014 a collector may not communicate credit information known or which should be known to be false, including failing to communicate that a disputed debt is disputed.";
-  var LAW_FURNISH2 = "15 U.S.C. \xA71681s-2(a)(1)(A) \u2014 a furnisher may not report information it knows or should know is inaccurate.";
-  function scanFile(file) {
-    const findings2 = [];
-    const seen = /* @__PURE__ */ new Set();
-    const add = (finding) => {
-      if (!finding || seen.has(finding.id)) return;
-      seen.add(finding.id);
-      findings2.push({
-        confidence: finding.confidence || (finding.mail === false ? "verify" : "high"),
-        mail: finding.mail ?? finding.severity !== "watch",
-        ...finding
-      });
-    };
-    const reports = file.reports?.length ? file.reports : [{ id: "single", bureau: "unknown", reportDate: file.reportDate }];
-    for (const report of reports) {
-      const tradelines = (file.tradelines || []).filter((item) => !item.reportId || item.reportId === report.id || reports.length === 1);
-      const inquiries = (file.inquiries || []).filter((item) => !item.reportId || item.reportId === report.id || reports.length === 1);
-      const slice = { ...file, reportDate: report.reportDate || file.reportDate, tradelines, inquiries };
-      for (const finding of scan(slice)) add({ ...finding, reportDate: slice.reportDate });
-      for (const tradeline of tradelines) scanMetroExtras(tradeline, slice, add);
-      scanInquiryExtras(inquiries, slice.reportDate, add);
-    }
-    scanCrossBureau(file, add);
-    scanMultiMonth(file, add);
-    scanPersonal(file, add);
-    scanPublicRecords(file, add);
-    return findings2.sort((a, b) => b.pressure - a.pressure || String(a.severity).localeCompare(String(b.severity)));
-  }
-  function labelOf2(tradeline) {
-    const report = tradeline.reportDate ? ` on the ${tradeline.reportDate} report` : "";
-    return `${tradeline.creditor || "Unnamed account"} (${bureauName(tradeline.bureau)}${report})`;
-  }
-  function stampFacts(pairs) {
-    return pairs.filter(([, value]) => value != null && value !== "").map(([key, value]) => `${key}: ${value}`).join(". ");
-  }
-  function scanMetroExtras(tradeline, file, add) {
-    const id = tradeline.id;
-    const name = labelOf2(tradeline);
-    const reportDate = parseDate(tradeline.reportDate || file.reportDate);
-    const opened = parseDate(tradeline.dateOpened);
-    const closed = parseDate(tradeline.dateClosed);
-    const lastPayment = parseDate(tradeline.dateOfLastPayment);
-    const dola = parseDate(tradeline.dateOfLastActivity);
-    const dofd = parseDate(tradeline.dofd);
-    const chargeOff = parseDate(tradeline.chargeOffDate);
-    const removal = parseDate(tradeline.scheduledRemoval);
-    const history = sortedHistory(tradeline.paymentHistory);
-    const negative = tradeline.isChargeOff || tradeline.isCollection || /charge|collect|past due|delinq/i.test(`${tradeline.status} ${tradeline.accountType}`);
-    const paidOrClosed = /paid|settled|closed|sold|transfer/i.test(`${tradeline.status} ${tradeline.remarks}`) || Boolean(closed);
-    if (dola) {
-      addDateCheck(add, id, tradeline, "dola", dola, opened, closed, reportDate, name);
-    }
-    if (opened && reportDate && opened.getTime() > reportDate.getTime()) {
-      add({
-        id: `${id}:open-future`,
-        tradelineId: id,
-        severity: "delete",
-        pressure: 5,
-        category: "dates",
-        title: "Open date is after the report date",
-        plain: `${name} opened ${formatDate(tradeline.dateOpened)}, after this report dated ${formatDate(tradeline.reportDate || file.reportDate)}.`,
-        facts: stampFacts([["Date opened", tradeline.dateOpened], ["Report date", tradeline.reportDate || file.reportDate]]),
-        law: LAW_ACCURACY2,
-        demand: "Delete or correct the open date so it is not later than the report."
-      });
-    }
-    if (chargeOff && opened && chargeOff.getTime() < opened.getTime()) {
-      add({
-        id: `${id}:co-before-open`,
-        tradelineId: id,
-        severity: "delete",
-        pressure: 5,
-        category: "dates",
-        title: "Charge-off date is before the account opened",
-        plain: `${name} shows a charge-off on ${formatDate(tradeline.chargeOffDate)} and an open date of ${formatDate(tradeline.dateOpened)}.`,
-        facts: stampFacts([["Charge-off", tradeline.chargeOffDate], ["Opened", tradeline.dateOpened]]),
-        law: LAW_ACCURACY2,
-        demand: "Delete the tradeline or correct the impossible date sequence."
-      });
-    }
-    if (dola && opened && dola.getTime() < opened.getTime()) {
-      add({
-        id: `${id}:dola-before-open`,
-        tradelineId: id,
-        severity: "correct",
-        pressure: 3,
-        category: "dates",
-        title: "Last activity is before the account opened",
-        plain: `${name} lists last activity ${formatDate(tradeline.dateOfLastActivity)} before it opened ${formatDate(tradeline.dateOpened)}.`,
-        facts: stampFacts([["DOLA", tradeline.dateOfLastActivity], ["Opened", tradeline.dateOpened]]),
-        law: LAW_ACCURACY2,
-        demand: "Correct the last-activity date or the open date."
-      });
-    }
-    if (paidOrClosed && ((tradeline.pastDue ?? 0) > 0 || /delinq|past due/i.test(tradeline.status)) && (tradeline.balance ?? 0) === 0) {
-      add({
-        id: `${id}:paid-but-pastdue`,
-        tradelineId: id,
-        severity: "delete",
-        pressure: 5,
-        category: "status",
-        title: "Paid or closed account still shows past due",
-        plain: `${name} is marked paid, settled, closed, or sold, the balance is $0, and it still shows ${money(tradeline.pastDue)} past due or a delinquent status.`,
-        facts: stampFacts([["Status", tradeline.status], ["Balance", tradeline.balance], ["Past due", tradeline.pastDue], ["Closed", tradeline.dateClosed]]),
-        law: `${LAW_FURNISH2} ${LAW_ACCURACY2}`,
-        demand: "Correct the status and past-due amount to match a paid or closed account, or delete the tradeline."
-      });
-    }
-    if ((tradeline.isChargeOff || tradeline.isCollection) && tradeline.balance != null) {
-      const cap = Math.max(tradeline.highBalance ?? 0, tradeline.originalAmount ?? 0, tradeline.chargeOffAmount ?? 0);
-      if (cap > 0 && tradeline.balance > cap + Math.max(25, cap * 0.05)) {
-        add({
-          id: `${id}:balance-over-original`,
-          tradelineId: id,
-          severity: "correct",
-          pressure: 4,
-          category: "math",
-          confidence: "verify",
-          mail: false,
-          title: "Charge-off or collection balance is above the original or high balance",
-          plain: `${name} shows a balance of ${money(tradeline.balance)} over a high/original amount of ${money(cap)}. Fees or interest may have been added. Check the contract before mailing.`,
-          facts: stampFacts([["Balance", tradeline.balance], ["High balance", tradeline.highBalance], ["Original amount", tradeline.originalAmount], ["Charge-off amount", tradeline.chargeOffAmount]]),
-          law: LAW_ACCURACY2,
-          demand: "Do not mail this point alone. Pair it with a contract or statement if the added amount is not authorized."
-        });
-      }
-    }
-    if (tradeline.isCollection) {
-      if (/^(open|revolving)$/i.test(tradeline.status) || /revolving|factoring/i.test(tradeline.accountType) || /^1\s*month$/i.test(tradeline.terms)) {
-        add({
-          id: `${id}:collection-metro2`,
-          tradelineId: id,
-          severity: "correct",
-          pressure: 4,
-          category: "status",
-          title: "Collection is coded like an open revolving or factoring account",
-          plain: `${name} is a collection, but the file shows status \u201C${tradeline.status || "blank"}\u201D, type \u201C${tradeline.accountType || "blank"}\u201D, terms \u201C${tradeline.terms || "blank"}\u201D.`,
-          facts: stampFacts([["Status", tradeline.status], ["Account type", tradeline.accountType], ["Terms", tradeline.terms], ["Original creditor", tradeline.originalCreditor]]),
-          law: `${LAW_FDCPA} Metro 2 collection accounts are not open revolving credit.`,
-          demand: "Correct the Metro 2 status, portfolio type, and terms to a collection, or delete the tradeline."
-        });
-      }
-      if (dofd && opened && monthKeyOf(dofd) >= monthKeyOf(opened) && !tradeline.originalCreditor) {
-        add({
-          id: `${id}:collector-clock-reset`,
-          tradelineId: id,
-          severity: "delete",
-          pressure: 5,
-          category: "reage",
-          confidence: "verify",
-          title: "Collection delinquency date is on or after the collector open date",
-          plain: `${name} starts the clock at ${formatDate(tradeline.dofd)}, on or after the collection opened ${formatDate(tradeline.dateOpened)}. A collector cannot restart the seven-year clock from its own open or assigned date.`,
-          facts: stampFacts([["DOFD", tradeline.dofd], ["Collection opened", tradeline.dateOpened]]),
-          law: `${LAW_DOFD2} ${LAW_OBSOLETE2}`,
-          demand: "Delete the collection unless the original creditor\u2019s first-delinquency date is reported."
-        });
-      }
-    }
-    const newest = history.filter((row) => row.code && row.code !== "ND").at(-1);
-    if (/current|pays as agreed|paid as agreed/i.test(tradeline.status) && history.some((row) => (severity(row.code) ?? 0) >= 1) && newest && (severity(newest.code) ?? 0) >= 1) {
-      add({
-        id: `${id}:current-with-lates`,
-        tradelineId: id,
-        severity: "delete",
-        pressure: 4,
-        category: "status",
-        title: "Current status disagrees with late payment history",
-        plain: `${name} is \u201C${tradeline.status}\u201D, but the newest coded month ${newest.ym} is ${newest.code}.`,
-        facts: stampFacts([["Status", tradeline.status], ["Newest history", `${newest.ym}:${newest.code}`]]),
-        law: LAW_ACCURACY2,
-        demand: "Correct the status or the payment history so they describe the same account."
-      });
-    }
-    if ((tradeline.isChargeOff || /charge/i.test(tradeline.status)) && history.length >= 3 && history.every((row) => row.code === "OK" || row.code === "ND")) {
-      add({
-        id: `${id}:chargeoff-all-ok`,
-        tradelineId: id,
-        severity: "delete",
-        pressure: 4,
-        category: "status",
-        title: "Charge-off status with an all-current payment history",
-        plain: `${name} is reported as a charge-off, but every coded history month is current or blank.`,
-        facts: stampFacts([["Status", tradeline.status], ["History months", history.map((row) => `${row.ym}:${row.code}`).join(", ")]]),
-        law: LAW_ACCURACY2,
-        demand: "Delete the tradeline unless the furnisher produces a history that actually shows the charge-off."
-      });
-    }
-    if (chargeOff || tradeline.isChargeOff) {
-      const after = history.filter((row) => chargeOff && row.ym > monthKeyOf(chargeOff) && (severity(row.code) ?? 0) >= 1);
-      const freshCo = history.filter((row, index) => row.code === "CO" && index > 0 && history[index - 1].code === "CO");
-      if (after.length) {
-        add({
-          id: `${id}:lates-after-co-extra`,
-          tradelineId: id,
-          severity: "delete",
-          pressure: 4,
-          category: "reage",
-          title: "New lates appear after charge-off",
-          plain: `${name} was charged off ${formatDate(tradeline.chargeOffDate)} and later months still show ${after.map((row) => `${row.ym}:${row.code}`).join(", ")}.`,
-          facts: stampFacts([["Charge-off", tradeline.chargeOffDate], ["Later codes", after.map((row) => `${row.ym}:${row.code}`).join(", ")]]),
-          law: `${LAW_DOFD2} Repeated post-charge-off delinquency codes can keep a score suppressed after the account should stop aging.`,
-          demand: "Delete the post-charge-off late codes. If the furnisher cannot, delete the tradeline."
-        });
-      } else if (freshCo.length >= 6 && !chargeOff) {
-        add({
-          id: `${id}:repeated-co`,
-          tradelineId: id,
-          severity: "correct",
-          pressure: 3,
-          category: "reage",
-          confidence: "verify",
-          mail: false,
-          title: "Charge-off is repeated month after month",
-          plain: `${name} repeats CO for ${freshCo.length + 1} months. Confirm whether each month is a true Metro 2 update or a recycled charge-off used to keep the score down.`,
-          facts: stampFacts([["CO months", history.filter((row) => row.code === "CO").map((row) => row.ym).join(", ")]]),
-          law: LAW_ACCURACY2,
-          demand: "Do not mail this alone. Use it with a date or status contradiction."
-        });
-      }
-    }
-    if (dofd && reportDate && negative) {
-      const deadline = reportingDeadline(dofd);
-      if (reportDate.getTime() > deadline.getTime()) {
-        add({
-          id: `${id}:obsolete-own-date`,
-          tradelineId: id,
-          severity: "delete",
-          pressure: 5,
-          category: "obsolete",
-          title: "Too old to report on this report\u2019s date",
-          plain: `${name} had a first delinquency on ${formatDate(tradeline.dofd)}. The reporting window closed ${formatDate(deadline)}. This copy is dated ${formatDate(tradeline.reportDate || file.reportDate)}.`,
-          facts: stampFacts([["DOFD", tradeline.dofd], ["Deadline", deadline.toISOString().slice(0, 10)], ["Report date", tradeline.reportDate || file.reportDate]]),
-          law: LAW_OBSOLETE2,
-          demand: "Delete the tradeline under the obsolescence rule. Do not update it. Do not re-age it."
-        });
-      }
-      const chain = uncuredChainStart(tradeline.paymentHistory);
-      if (chain && monthKeyOf(dofd) > chain) {
-        const earlierDeadline = reportingDeadline(`${chain}-01`);
-        if (reportDate.getTime() > earlierDeadline.getTime()) {
-          add({
-            id: `${id}:reage-masks-obsolete`,
-            tradelineId: id,
-            severity: "delete",
-            pressure: 5,
-            category: "obsolete",
-            title: "A later first-delinquency date hides an obsolete item",
-            plain: `${name} reports DOFD ${formatDate(tradeline.dofd)}, but the uncured late chain starts ${chain}. Using that earlier start, the item was already obsolete on ${formatDate(tradeline.reportDate || file.reportDate)}.`,
-            facts: stampFacts([["Reported DOFD", tradeline.dofd], ["History chain start", chain], ["Report date", tradeline.reportDate || file.reportDate]]),
-            law: `${LAW_DOFD2} ${LAW_OBSOLETE2}`,
-            demand: "Delete the tradeline. Do not accept a later DOFD that keeps an obsolete item alive."
-          });
-        }
-      }
-    }
-    if (removal && dofd) {
-      const deadline = reportingDeadline(dofd);
-      if (removal.getTime() > deadline.getTime() + 864e5 * 31) {
-        add({
-          id: `${id}:removal-too-late`,
-          tradelineId: id,
-          severity: "delete",
-          pressure: 4,
-          category: "obsolete",
-          title: "Scheduled removal is later than DOFD plus seven years and 180 days",
-          plain: `${name} is scheduled to remain until ${formatDate(tradeline.scheduledRemoval)}, but DOFD ${formatDate(tradeline.dofd)} only supports reporting through ${formatDate(deadline)}.`,
-          facts: stampFacts([["Scheduled removal", tradeline.scheduledRemoval], ["DOFD", tradeline.dofd], ["Statutory deadline", deadline.toISOString().slice(0, 10)]]),
-          law: LAW_OBSOLETE2,
-          demand: "Correct the scheduled removal date or delete the item when the statutory window closes."
-        });
-      }
-    } else if (removal && !dofd && negative) {
-      add({
-        id: `${id}:removal-without-dofd`,
-        tradelineId: id,
-        severity: "watch",
-        pressure: 2,
-        category: "obsolete",
-        confidence: "verify",
-        mail: false,
-        title: "Scheduled removal is printed without a first-delinquency date",
-        plain: `${name} shows a scheduled removal of ${formatDate(tradeline.scheduledRemoval)} and no DOFD. Check the original delinquency date before treating the removal month as proof.`,
-        facts: stampFacts([["Scheduled removal", tradeline.scheduledRemoval], ["DOFD", "not reported"]]),
-        law: LAW_DOFD2,
-        demand: "Do not mail this alone."
-      });
-    }
-  }
-  function addDateCheck(add, id, tradeline, kind, dola, opened, closed, reportDate, name) {
-    if (reportDate && dola.getTime() > reportDate.getTime()) {
-      add({
-        id: `${id}:dola-future`,
-        tradelineId: id,
-        severity: "delete",
-        pressure: 4,
-        category: "dates",
-        title: "Last activity is after the report date",
-        plain: `${name} lists last activity ${formatDate(tradeline.dateOfLastActivity)} on a report dated ${formatDate(tradeline.reportDate)}.`,
-        facts: stampFacts([["DOLA", tradeline.dateOfLastActivity], ["Report date", tradeline.reportDate]]),
-        law: LAW_ACCURACY2,
-        demand: "Correct the last-activity date."
-      });
-    }
-  }
-  function scanInquiryExtras(inquiries, reportDate, add) {
-    const hard = inquiries.filter((item) => item.kind !== "soft");
-    for (let i = 0; i < hard.length; i += 1) {
-      for (let j = i + 1; j < hard.length; j += 1) {
-        if (normalizeName(hard[i].name) && normalizeName(hard[i].name) === normalizeName(hard[j].name) && hard[i].date && hard[i].date === hard[j].date && hard[i].bureau === hard[j].bureau) {
-          add({
-            id: `${hard[i].id}:dup-inq-${hard[j].id}`,
-            inquiryId: hard[i].id,
-            severity: "correct",
-            pressure: 3,
-            category: "inquiry",
-            title: "Duplicate hard inquiry",
-            plain: `${hard[i].name} is listed twice as a hard inquiry on ${hard[i].date} at ${bureauName(hard[i].bureau)}.`,
-            facts: stampFacts([["Inquiry", hard[i].name], ["Date", hard[i].date], ["Bureau", hard[i].bureau]]),
-            law: LAW_ACCURACY2,
-            demand: "Delete the duplicate inquiry."
-          });
-        }
-      }
-    }
-  }
-  function sameBureauAccount(left, right) {
-    if (!left || !right) return false;
-    const leftName = normalizeName(left.creditor);
-    const rightName = normalizeName(right.creditor);
-    if (!leftName || !rightName) return false;
-    const namesClose = leftName === rightName || leftName.includes(rightName) || rightName.includes(leftName);
-    if (!namesClose) return false;
-    const leftTail = last4(left.accountNumber);
-    const rightTail = last4(right.accountNumber);
-    if (leftTail && rightTail && leftTail === rightTail) return true;
-    return Boolean(left.dateOpened && right.dateOpened && left.dateOpened === right.dateOpened);
-  }
-  function sameDebt(left, right) {
-    if (!left || !right) return false;
-    const leftTail = last4(left.accountNumber);
-    const rightTail = last4(right.accountNumber);
-    const leftName = normalizeName(left.creditor);
-    const rightName = normalizeName(right.creditor);
-    if (leftTail && rightTail && leftTail === rightTail && leftName && rightName && (leftName === rightName || leftName.includes(rightName) || rightName.includes(leftName))) {
-      return true;
-    }
-    if (leftName && rightName && (leftName === rightName || leftName.includes(rightName) || rightName.includes(leftName))) {
-      if (left.dateOpened && right.dateOpened && left.dateOpened === right.dateOpened) return true;
-      if (!leftTail || !rightTail) return Boolean(left.dateOpened && left.dateOpened === right.dateOpened);
-    }
-    const leftOrig = normalizeName(left.originalCreditor);
-    const rightOrig = normalizeName(right.originalCreditor);
-    if (left.isCollection && right.isCollection && leftOrig && leftOrig === rightOrig && leftOrig.length > 3) return true;
-    if (left.isCollection && rightOrig && normalizeName(left.originalCreditor) === rightName) return true;
-    if (right.isCollection && leftOrig && normalizeName(right.originalCreditor) === leftName) return true;
-    return false;
-  }
-  function latestByBureau(tradelines) {
-    const map = /* @__PURE__ */ new Map();
-    for (const tradeline of tradelines) {
-      const key = `${tradeline.bureau}|${normalizeName(tradeline.creditor)}|${last4(tradeline.accountNumber) || tradeline.dateOpened || tradeline.id}`;
-      const current = map.get(key);
-      if (!current || String(tradeline.reportDate || "") >= String(current.reportDate || "")) map.set(key, tradeline);
-    }
-    return [...map.values()];
-  }
-  function scanCrossBureau(file, add) {
-    const latest = latestByBureau(file.tradelines || []);
-    for (let i = 0; i < latest.length; i += 1) {
-      for (let j = i + 1; j < latest.length; j += 1) {
-        const left = latest[i];
-        const right = latest[j];
-        if (left.bureau === right.bureau) continue;
-        if (!sameBureauAccount(left, right)) continue;
-        const clashes = [];
-        const compare = (label, a, b, moneyField = false) => {
-          if (a == null || b == null || a === "" || b === "") return;
-          if (moneyField) {
-            const gap = Math.abs(a - b);
-            const scale = Math.max(Math.abs(a), Math.abs(b), 1);
-            if (gap > Math.max(50, scale * 0.05)) clashes.push(`${label} ${money(a)} versus ${money(b)}`);
-          } else if (String(a) !== String(b)) {
-            clashes.push(`${label} ${a} versus ${b}`);
-          }
-        };
-        compare("balance", left.balance, right.balance, true);
-        compare("past due", left.pastDue, right.pastDue, true);
-        compare("limit", left.creditLimit, right.creditLimit, true);
-        compare("high balance", left.highBalance, right.highBalance, true);
-        compare("opened", left.dateOpened, right.dateOpened);
-        compare("closed", left.dateClosed, right.dateClosed);
-        compare("DOFD", left.dofd, right.dofd);
-        if (left.bureau === "equifax" && right.bureau === "equifax") {
-          compare("DOLA", left.dateOfLastActivity, right.dateOfLastActivity);
-        }
-        compare("last payment", left.dateOfLastPayment, right.dateOfLastPayment);
-        compare("scheduled removal", left.scheduledRemoval, right.scheduledRemoval);
-        if (left.status && right.status && normalizeName(left.status) !== normalizeName(right.status) && statusBucket(left.status) !== "unknown" && statusBucket(right.status) !== "unknown" && statusBucket(left.status) !== statusBucket(right.status)) {
-          clashes.push(`status \u201C${left.status}\u201D versus \u201C${right.status}\u201D`);
-        }
-        const historyClash = historyConflicts(left.paymentHistory, right.paymentHistory);
-        if (historyClash.length) clashes.push(`payment history ${historyClash.slice(0, 6).join(", ")}`);
-        if (!clashes.length) continue;
-        for (const side of [left, right]) {
-          const other = side.id === left.id ? right : left;
-          add({
-            id: `${side.id}:cross3-${left.id}-${right.id}`,
-            tradelineId: side.id,
-            severity: "delete",
-            pressure: 5,
-            category: "cross",
-            title: "Bureaus disagree on the same account",
-            plain: `${bureauName(side.bureau)} and ${bureauName(other.bureau)} do not match on ${side.creditor}: ${clashes.join("; ")}.`,
-            facts: `Matched ${left.creditor} / ${right.creditor}. ${clashes.join("; ")}.`,
-            law: `${LAW_ACCURACY2} 15 U.S.C. \xA71681i(a)(5)(A)`,
-            demand: "Delete this bureau's tradeline unless it is corrected to one set of facts that also matches the payment grid."
-          });
-        }
-      }
-    }
-  }
-  function statusBucket(status) {
-    const text = String(status ?? "").toLowerCase();
-    if (/charge/.test(text)) return "chargeoff";
-    if (/collect/.test(text)) return "collection";
-    if (/current|agreed|open/.test(text) && !/closed/.test(text)) return "current";
-    if (/paid|closed|settled/.test(text)) return "closed";
-    if (/late|past due|delinq/.test(text)) return "late";
-    return "unknown";
-  }
-  function historyConflicts(left = [], right = []) {
-    const a = new Map(sortedHistory(left).map((row) => [row.ym, row.code]));
-    const b = new Map(sortedHistory(right).map((row) => [row.ym, row.code]));
-    const clashes = [];
-    for (const [ym, code] of a) {
-      if (!b.has(ym)) continue;
-      const other = b.get(ym);
-      if (!code || !other || code === "ND" || other === "ND") continue;
-      if (code !== other) clashes.push(`${ym} ${code} vs ${other}`);
-    }
-    return clashes;
-  }
-  function scanMultiMonth(file, add) {
-    const groups = [];
-    for (const tradeline of file.tradelines || []) {
-      const group = groups.find((items) => items[0].bureau === tradeline.bureau && (sameDebt(items[0], tradeline) || sameDebt(tradeline, items[0])));
-      if (group) group.push(tradeline);
-      else groups.push([tradeline]);
-    }
-    for (const group of groups) {
-      const ordered = [...group].sort((a, b) => String(a.reportDate || "").localeCompare(String(b.reportDate || "")));
-      for (let i = 1; i < ordered.length; i += 1) {
-        const older = ordered[i - 1];
-        const newer = ordered[i];
-        if (!older.reportDate || !newer.reportDate || older.reportDate === newer.reportDate) continue;
-        for (const field of [
-          ["dofd", "DOFD"],
-          ["dateOfLastActivity", "DOLA"],
-          ["dateOpened", "Date opened"],
-          ["dateOfLastPayment", "Date of last payment"]
-        ]) {
-          const oldValue = older[field[0]];
-          const newValue = newer[field[0]];
-          if (oldValue && newValue && newValue > oldValue) {
-            add({
-              id: `${newer.id}:shift-${field[0]}-${older.id}`,
-              tradelineId: newer.id,
-              severity: "delete",
-              pressure: 5,
-              category: "reage",
-              title: `${field[1]} moved forward between reports`,
-              plain: `${labelOf2(newer)} moved ${field[1]} from ${oldValue} on the ${older.reportDate} report to ${newValue} on the ${newer.reportDate} report.`,
-              facts: stampFacts([["Older report", older.reportDate], [`Older ${field[1]}`, oldValue], ["Newer report", newer.reportDate], [`Newer ${field[1]}`, newValue]]),
-              law: `${LAW_DOFD2} ${LAW_ACCURACY2}`,
-              demand: "Delete or correct the newer date. A later delinquency or activity date can re-age the item."
-            });
-          }
-        }
-        const flips = [];
-        const oldHist = new Map(sortedHistory(older.paymentHistory).map((row) => [row.ym, row.code]));
-        for (const row of sortedHistory(newer.paymentHistory)) {
-          const previous = oldHist.get(row.ym);
-          if (!previous || previous === "ND" || row.code === "ND") continue;
-          if ((previous === "OK" || previous === "PP") && (severity(row.code) ?? 0) >= 1) {
-            flips.push(`${row.ym} ${previous}\u2192${row.code}`);
-          }
-        }
-        if (flips.length) {
-          add({
-            id: `${newer.id}:history-backfill-${older.id}`,
-            tradelineId: newer.id,
-            severity: "delete",
-            pressure: 5,
-            category: "reage",
-            title: "Payment history was back-filled from current to late",
-            plain: `${labelOf2(newer)} changed previously current months to late or charge-off: ${flips.join(", ")}.`,
-            facts: stampFacts([["Older report", older.reportDate], ["Newer report", newer.reportDate], ["Flipped months", flips.join(", ")]]),
-            law: LAW_ACCURACY2,
-            demand: "Restore the earlier current codes or delete the rewritten months."
-          });
-        }
-      }
-    }
-    const collections = (file.tradelines || []).filter((item) => item.isCollection);
-    const byBureau = /* @__PURE__ */ new Map();
-    for (const item of collections) {
-      const key = item.bureau;
-      if (!byBureau.has(key)) byBureau.set(key, []);
-      byBureau.get(key).push(item);
-    }
-    for (const [bureau, items] of byBureau) {
-      const dates = [...new Set((file.reports || []).filter((report) => report.bureau === bureau || report.bureau === "mixed").map((report) => report.reportDate).concat(items.map((item) => item.reportDate)).filter(Boolean))].sort();
-      if (dates.length < 2) continue;
-      for (let i = 1; i < dates.length; i += 1) {
-        const olderDate = dates[i - 1];
-        const newerDate = dates[i];
-        const older = items.filter((item) => item.reportDate === olderDate);
-        const newer = items.filter((item) => item.reportDate === newerDate);
-        for (const item of newer) {
-          const existed = older.some((prior) => sameDebt(prior, item) || sameDebt(item, prior));
-          if (!existed) {
-            add({
-              id: `${item.id}:zombie-${olderDate}-${newerDate}`,
-              tradelineId: item.id,
-              severity: "delete",
-              pressure: 5,
-              category: "duplicate",
-              title: "Collection reappeared on a newer report",
-              plain: `${labelOf2(item)} is on the ${newerDate} report and was not on the ${olderDate} report from the same bureau.`,
-              facts: stampFacts([["Older report", olderDate], ["Newer report", newerDate], ["Collector", item.creditor], ["Original creditor", item.originalCreditor], ["Opened", item.dateOpened]]),
-              law: LAW_REINSERT,
-              demand: "Delete the reinserted collection unless the bureau can show the required reinsertion notice and certification."
-            });
-          }
-        }
-      }
-    }
-  }
-  function scanPersonal(file, add) {
-    const names = [...new Set((file.personal?.names || []).map((name) => name.trim()).filter(Boolean))];
-    const addresses = [...new Set((file.personal?.addresses || []).map((item) => item.trim()).filter(Boolean))];
-    if (names.length > 1) {
-      add({
-        id: "personal:names",
-        severity: "watch",
-        pressure: 1,
-        category: "personal",
-        confidence: "verify",
-        mail: false,
-        title: "Name variations across the loaded reports",
-        plain: `The loaded reports show more than one name form: ${names.join(" | ")}. Clean mixed-file risk before a bureau auto-verifies the wrong person.`,
-        facts: stampFacts([["Names", names.join(" | ")]]),
-        law: LAW_ACCURACY2,
-        demand: "Do not mail this alone. Use it as a mixed-file checklist."
-      });
-    }
-    if (addresses.length > 3) {
-      add({
-        id: "personal:addresses",
-        severity: "watch",
-        pressure: 1,
-        category: "personal",
-        confidence: "verify",
-        mail: false,
-        title: "Several addresses are on the loaded reports",
-        plain: `${addresses.length} address lines were read. Confirm which ones are yours before disputing accounts.`,
-        facts: stampFacts([["Address count", addresses.length]]),
-        law: LAW_ACCURACY2,
-        demand: "Do not mail this alone."
-      });
-    }
-  }
-  function scanPublicRecords(file, add) {
-    const discharged = (file.publicRecords || []).some((record) => record.type === "bankruptcy" && /discharged/i.test(record.status || ""));
-    if (!discharged) return;
-    for (const tradeline of file.tradelines || []) {
-      if ((tradeline.balance ?? 0) > 0 && tradeline.dischargedBankruptcy) {
-        add({
-          id: `${tradeline.id}:bk-balance`,
-          tradelineId: tradeline.id,
-          severity: "delete",
-          pressure: 5,
-          category: "status",
-          title: "Discharged bankruptcy still shows a balance",
-          plain: `${labelOf2(tradeline)} still shows ${money(tradeline.balance)} after a discharged bankruptcy on the file.`,
-          facts: stampFacts([["Balance", tradeline.balance], ["Public record", "bankruptcy discharged"]]),
-          law: LAW_ACCURACY2,
-          demand: "Correct the balance to zero with the bankruptcy remark, or delete the tradeline."
-        });
-      }
-    }
-  }
-
   // src/parsers/common.mjs
   var serial = 0;
   function nextId2(prefix) {
@@ -29874,17 +29252,19 @@ Chester, PA 19016`,
     }
     if (raw === "C/O" || raw === "CO" || raw === "CHG") return "CO";
     if (raw === "COL" || raw === "C" && bureau !== "labeled") return "CO";
-    if (raw === "ND" || raw === "X" || raw === "-" || raw === "\u2014") return "ND";
+    if (raw === "ND" || raw === "N/R" || raw === "NR" || raw === "X" || raw === "-" || raw === "\u2014") return "ND";
     if (/^\d{2,3}$/.test(raw)) return raw;
     return raw;
   }
+  var CHARGE_OFF_RE = /\bcharge[\s-]?off\b|\bcharged[\s-]?off\b|\bwritten[\s-]?off\b|\bprofit\s+and\s+loss\b/i;
   function makeTradeline(fields) {
     const status = clean(fields.status);
     const accountType = clean(fields.accountType);
     const remarks = clean(fields.remarks);
     const creditor = clean(fields.creditor) || "Unnamed account";
-    const collection = Boolean(fields.isCollection) || /collect|debt buyer|factoring/i.test(`${status} ${accountType}`);
-    const chargeOff = Boolean(fields.isChargeOff) || /charge[\s-]?off|charged off|written off/i.test(`${status} ${accountType} ${remarks}`);
+    const collection = Boolean(fields.isCollection) || /\bcollect(?:ion)?\b|debt buyer|factoring/i.test(`${status} ${accountType}`);
+    const chargeOff = Boolean(fields.isChargeOff) || CHARGE_OFF_RE.test(`${status} ${accountType} ${remarks}`);
+    const closedFlag = Boolean(fields.isClosed) || Boolean(fields.dateClosed) || /\bclosed\b|\bpaid and closed\b|\btransfer(?:red)?\b|\bsold\b/i.test(`${status} ${remarks}`);
     return {
       id: fields.id || nextId2("tl"),
       bureau: fields.bureau || "unknown",
@@ -29896,6 +29276,7 @@ Chester, PA 19016`,
       status,
       dateOpened: fields.dateOpened || null,
       dateClosed: fields.dateClosed || null,
+      statusUpdated: fields.statusUpdated || null,
       dateReported: fields.dateReported || null,
       dateOfLastPayment: fields.dateOfLastPayment || null,
       dateOfLastActivity: fields.dateOfLastActivity || null,
@@ -29910,10 +29291,12 @@ Chester, PA 19016`,
       chargeOffAmount: fields.chargeOffAmount ?? null,
       originalAmount: fields.originalAmount ?? null,
       paymentHistory: fields.paymentHistory || [],
+      historyUncertain: Boolean(fields.historyUncertain),
       remarks,
       originalCreditor: clean(fields.originalCreditor),
       isCollection: collection,
       isChargeOff: chargeOff,
+      isClosed: closedFlag,
       dischargedBankruptcy: Boolean(fields.dischargedBankruptcy) || /discharged|bankrupt/i.test(remarks),
       terms: clean(fields.terms),
       responsibility: clean(fields.responsibility)
@@ -29925,14 +29308,944 @@ Chester, PA 19016`,
       bureau: fields.bureau || "unknown",
       reportId: fields.reportId || null,
       reportDate: fields.reportDate || null,
-      name: clean(fields.name) || "Inquiry",
+      name: clean(fields.name) || "Unnamed inquiry",
       date: fields.date || null,
-      kind: fields.kind || "unknown",
+      kind: fields.kind || "hard",
+      permissiblePurpose: fields.permissiblePurpose || "unknown",
       onRecordUntil: fields.onRecordUntil || null
     };
   }
   function skipNoise(line) {
-    return /^(prepared for|confirmation|page \d|https?:|personal &|confidential|\d+ of \d+|date:|report date|credit report$)/i.test(line) || /EFX-ACR|DISC\s+Page/i.test(line);
+    const text = clean(line);
+    if (!text) return true;
+    if (/^Page\s+\d+\s+of\s+\d+$/i.test(text)) return true;
+    if (/^\d+\s+of\s+\d+$/i.test(text)) return true;
+    if (/^\d+\s*\/\s*\d+$/.test(text)) return true;
+    if (/^EFX-ACR-/i.test(text)) return true;
+    if (/^https?:\/\//i.test(text)) return true;
+    return false;
+  }
+
+  // src/audit.mjs
+  var LAW_DOFD2 = "15 U.S.C. \xA71681s-2(a)(5) \u2014 the furnisher must report the date of first delinquency used for the obsolescence clock.";
+  var LAW_OBSOLETE2 = "15 U.S.C. \xA71681c(a)(4) and \xA71681c(c) \u2014 a collection or charge-off may not be reported for more than seven years after the 180-day period that starts on the date of first delinquency.";
+  var LAW_BK_OBSOLETE = "15 U.S.C. \xA71681c(a)(1) \u2014 a Chapter 7 bankruptcy may not be reported for more than 10 years from the filing date (and Chapter 13 is normally removed after 7 years).";
+  var LAW_ACCURACY2 = "15 U.S.C. \xA71681e(b) \u2014 a bureau must follow reasonable procedures to assure maximum possible accuracy.";
+  var LAW_REINVEST = "15 U.S.C. \xA71681i(a)(5)(A) \u2014 if disputed information is inaccurate or cannot be verified, the bureau must promptly delete or modify it.";
+  var LAW_REINSERT = "15 U.S.C. \xA71681i(a)(5)(B) \u2014 a deleted item may not be reinserted unless the furnisher certifies it is complete and accurate, and the consumer is notified.";
+  var LAW_FDCPA = "15 U.S.C. \xA71692e(8) \u2014 a collector may not communicate credit information known or which should be known to be false, including failing to communicate that a disputed debt is disputed.";
+  var LAW_FURNISH2 = "15 U.S.C. \xA71681s-2(a)(1)(A) \u2014 a furnisher may not report information it knows or should know is inaccurate.";
+  var LAW_INQUIRY = "15 U.S.C. \xA71681b \u2014 a consumer report may only be furnished for a permissible purpose.";
+  function scanFile(file) {
+    const findings2 = [];
+    const seen = /* @__PURE__ */ new Set();
+    const add = (finding) => {
+      if (!finding || seen.has(finding.id)) return;
+      seen.add(finding.id);
+      findings2.push({
+        confidence: finding.confidence || (finding.mail === false ? "verify" : "high"),
+        mail: finding.mail ?? finding.severity !== "watch",
+        ...finding
+      });
+    };
+    const reports = file.reports?.length ? file.reports : [{ id: "single", bureau: "unknown", reportDate: file.reportDate }];
+    for (const report of reports) {
+      const tradelines = (file.tradelines || []).filter((item) => !item.reportId || item.reportId === report.id || reports.length === 1);
+      const inquiries = (file.inquiries || []).filter((item) => !item.reportId || item.reportId === report.id || reports.length === 1);
+      const slice = { ...file, reportDate: report.reportDate || file.reportDate, tradelines, inquiries };
+      for (const finding of scan(slice)) add({ ...finding, reportDate: slice.reportDate });
+      for (const tradeline of tradelines) scanMetroExtras(tradeline, slice, add);
+      scanInquiryExtras(inquiries, slice.reportDate, add);
+    }
+    scanCrossBureau(file, add);
+    scanMultiMonth(file, add);
+    scanPersonal(file, add);
+    scanPublicRecords(file, add);
+    return findings2.sort((a, b) => b.pressure - a.pressure || String(a.severity).localeCompare(String(b.severity)));
+  }
+  function labelOf2(tradeline) {
+    const report = tradeline.reportDate ? ` on the ${tradeline.reportDate} report` : "";
+    return `${tradeline.creditor || "Unnamed account"} (${bureauName(tradeline.bureau)}${report})`;
+  }
+  function stampFacts(pairs) {
+    return pairs.filter(([, value]) => value != null && value !== "").map(([key, value]) => `${key}: ${value}`).join(". ");
+  }
+  function scanMetroExtras(tradeline, file, add) {
+    const id = tradeline.id;
+    const name = labelOf2(tradeline);
+    const reportDate = parseDate(tradeline.reportDate || file.reportDate);
+    const opened = parseDate(tradeline.dateOpened);
+    const closed = parseDate(tradeline.dateClosed);
+    const dola = parseDate(tradeline.dateOfLastActivity);
+    const dofd = parseDate(tradeline.dofd);
+    const chargeOff = parseDate(tradeline.chargeOffDate);
+    const removal = parseDate(tradeline.scheduledRemoval);
+    const history = sortedHistory(tradeline.paymentHistory);
+    const statusAndRemarks = `${tradeline.status || ""} ${tradeline.remarks || ""}`;
+    const negative = tradeline.isChargeOff || tradeline.isCollection || CHARGE_OFF_RE.test(statusAndRemarks) || /\bcollect(?:ion)?\b|\bpast due\b|\bdelinq/i.test(statusAndRemarks.replace(/\$0(?:\.00)?\s*past\s+due/gi, ""));
+    const paidOrClosed = tradeline.isClosed || /\bpaid\b|\bsettled\b|\bclosed\b|\bsold\b|\btransfer/i.test(statusAndRemarks) || Boolean(closed);
+    if (dola) {
+      addDateCheck(add, id, tradeline, "dola", dola, opened, closed, reportDate, name);
+    }
+    if (opened && reportDate && opened.getTime() > reportDate.getTime()) {
+      add({
+        id: `${id}:open-future`,
+        tradelineId: id,
+        severity: "delete",
+        pressure: 5,
+        category: "dates",
+        title: "Open date is after the report date",
+        plain: `${name} opened ${formatDate(tradeline.dateOpened)}, after this report dated ${formatDate(tradeline.reportDate || file.reportDate)}.`,
+        facts: stampFacts([["Date opened", tradeline.dateOpened], ["Report date", tradeline.reportDate || file.reportDate]]),
+        law: LAW_ACCURACY2,
+        demand: "Delete or correct the open date so it is not later than the report."
+      });
+    }
+    if (chargeOff && opened && chargeOff.getTime() < opened.getTime()) {
+      add({
+        id: `${id}:co-before-open`,
+        tradelineId: id,
+        severity: "delete",
+        pressure: 5,
+        category: "dates",
+        title: "Charge-off date is before the account opened",
+        plain: `${name} shows a charge-off on ${formatDate(tradeline.chargeOffDate)} and an open date of ${formatDate(tradeline.dateOpened)}.`,
+        facts: stampFacts([["Charge-off", tradeline.chargeOffDate], ["Opened", tradeline.dateOpened]]),
+        law: LAW_ACCURACY2,
+        demand: "Delete the tradeline or correct the impossible date sequence."
+      });
+    }
+    if (dola && opened && dola.getTime() < opened.getTime()) {
+      add({
+        id: `${id}:dola-before-open`,
+        tradelineId: id,
+        severity: "correct",
+        pressure: 3,
+        category: "dates",
+        title: "Last activity is before the account opened",
+        plain: `${name} lists last activity ${formatDate(tradeline.dateOfLastActivity)} before it opened ${formatDate(tradeline.dateOpened)}.`,
+        facts: stampFacts([["DOLA", tradeline.dateOfLastActivity], ["Opened", tradeline.dateOpened]]),
+        law: LAW_ACCURACY2,
+        demand: "Correct the last-activity date or the open date."
+      });
+    }
+    if (paidOrClosed && ((tradeline.pastDue ?? 0) > 0 || /delinq|past due/i.test(tradeline.status.replace(/\$0(?:\.00)?\s*past\s+due/gi, ""))) && (tradeline.balance ?? 0) === 0) {
+      add({
+        id: `${id}:paid-but-pastdue`,
+        tradelineId: id,
+        severity: "delete",
+        pressure: 5,
+        category: "status",
+        title: "Paid or closed account still shows past due",
+        plain: `${name} is marked paid, settled, closed, or sold, the balance is $0, and it still shows ${money(tradeline.pastDue)} past due or a delinquent status.`,
+        facts: stampFacts([["Status", tradeline.status], ["Balance", tradeline.balance], ["Past due", tradeline.pastDue], ["Closed", tradeline.dateClosed]]),
+        law: `${LAW_FURNISH2} ${LAW_ACCURACY2}`,
+        demand: "Correct the status and past-due amount to match a paid or closed account, or delete the tradeline."
+      });
+    }
+    const saysSold = /\bsold\b|purchased by another lender/i.test(statusAndRemarks);
+    const saysPaidFull = /\bpaid in full\b/i.test(statusAndRemarks);
+    if (saysSold && saysPaidFull) {
+      add({
+        id: `${id}:sold-and-paid-conflict`,
+        tradelineId: id,
+        severity: "correct",
+        pressure: 4,
+        category: "status",
+        confidence: "verify",
+        mail: false,
+        title: "Account is described as both sold and paid in full",
+        plain: `${name} says "${tradeline.status}" and remarks "${tradeline.remarks}". Confirm whether you paid this account in full or it was sold unpaid, then request one consistent disposition.`,
+        facts: stampFacts([["Status", tradeline.status], ["Remarks", tradeline.remarks], ["Balance", tradeline.balance]]),
+        law: `${LAW_ACCURACY2} ${LAW_REINVEST}`,
+        demand: "Confirm whether the account was paid in full; then demand the bureau correct the status and remarks to one consistent disposition."
+      });
+    }
+    if (!tradeline.isCollection && /\bsold\b|purchased by another lender|\baccount transferred or sold\b/i.test(statusAndRemarks) && (tradeline.balance ?? 0) > 0) {
+      add({
+        id: `${id}:sold-with-balance`,
+        tradelineId: id,
+        severity: "delete",
+        pressure: 5,
+        category: "math",
+        title: "Sold or transferred account still reports a balance",
+        plain: `${name} indicates the debt was sold or transferred, but still reports a balance of ${money(tradeline.balance)}. A sold debt should report a $0 balance at the original creditor.`,
+        facts: stampFacts([["Status", tradeline.status], ["Remarks", tradeline.remarks], ["Balance", tradeline.balance]]),
+        law: `${LAW_ACCURACY2} ${LAW_FURNISH2}`,
+        demand: "Correct the balance to $0 to reflect the sale/transfer, or delete the tradeline."
+      });
+    }
+    if (chargeOff && tradeline.isChargeOff && history.length) {
+      const firstCo = history.find((row) => !row.uncertain && row.code === "CO");
+      if (firstCo) {
+        const firstCoDate = parseDate(`${firstCo.ym}-01`);
+        if (firstCoDate && chargeOff.getTime() - firstCoDate.getTime() > 864e5 * 185) {
+          add({
+            id: `${id}:major-delinq-lag`,
+            tradelineId: id,
+            severity: "watch",
+            pressure: 2,
+            category: "dates",
+            confidence: "verify",
+            mail: false,
+            title: "Major delinquency date is months after the first charge-off on the grid",
+            plain: `${name} first shows CO in ${firstCo.ym}, but lists Date Major Delinquency 1st Reported as ${formatDate(tradeline.chargeOffDate)}. Verify that this later date is not being used for reporting or scoring.`,
+            facts: stampFacts([["First CO on grid", firstCo.ym], ["Major delinquency date", tradeline.chargeOffDate], ["DOFD", tradeline.dofd]]),
+            law: LAW_ACCURACY2,
+            demand: "Use as a verification or correction item if needed; confirm DOFD governs the 7-year clock."
+          });
+        }
+      }
+    }
+    if ((tradeline.isChargeOff || tradeline.isCollection) && tradeline.balance != null) {
+      const cap = Math.max(tradeline.highBalance ?? 0, tradeline.originalAmount ?? 0, tradeline.chargeOffAmount ?? 0);
+      if (cap > 0 && tradeline.balance > cap + Math.max(25, cap * 0.05)) {
+        add({
+          id: `${id}:balance-over-original`,
+          tradelineId: id,
+          severity: "correct",
+          pressure: 4,
+          category: "math",
+          confidence: "verify",
+          mail: false,
+          title: "Charge-off or collection balance is above the original or high balance",
+          plain: `${name} shows a balance of ${money(tradeline.balance)} over a high/original amount of ${money(cap)}. Fees or interest may have been added. Check the contract before mailing.`,
+          facts: stampFacts([["Balance", tradeline.balance], ["High balance", tradeline.highBalance], ["Original amount", tradeline.originalAmount], ["Charge-off amount", tradeline.chargeOffAmount]]),
+          law: LAW_ACCURACY2,
+          demand: "Do not mail this point alone. Pair it with a contract or statement if the added amount is not authorized."
+        });
+      }
+    }
+    if (tradeline.isCollection) {
+      if (/revolving/i.test(tradeline.accountType) && (tradeline.creditLimit ?? 0) > 0) {
+        add({
+          id: `${id}:collection-revolving-limit`,
+          tradelineId: id,
+          severity: "correct",
+          pressure: 4,
+          category: "status",
+          confidence: "verify",
+          mail: false,
+          title: "Collection is reported as revolving credit with a credit limit",
+          plain: `${name} is a collection, but shows account type "${tradeline.accountType}" and credit limit ${money(tradeline.creditLimit)}.`,
+          facts: stampFacts([["Account type", tradeline.accountType], ["Credit limit", tradeline.creditLimit]]),
+          law: `${LAW_ACCURACY2} ${LAW_FDCPA}`,
+          demand: "Request correction so the collection is not reported as an active revolving credit line."
+        });
+      }
+      if (dofd && opened && monthKeyOf(dofd) >= monthKeyOf(opened) && !tradeline.originalCreditor) {
+        add({
+          id: `${id}:collector-clock-reset`,
+          tradelineId: id,
+          severity: "delete",
+          pressure: 5,
+          category: "reage",
+          confidence: "verify",
+          mail: false,
+          title: "Collection delinquency date is on or after the collector open date",
+          plain: `${name} starts the clock at ${formatDate(tradeline.dofd)}, on or after the collection opened ${formatDate(tradeline.dateOpened)}. A collector cannot restart the seven-year clock from its own open or assigned date.`,
+          facts: stampFacts([["DOFD", tradeline.dofd], ["Collection opened", tradeline.dateOpened]]),
+          law: `${LAW_DOFD2} ${LAW_OBSOLETE2}`,
+          demand: "Verify the original creditor delinquency date before mailing; dispute if the collector used its assignment date as DOFD."
+        });
+      }
+      const isMedical = /\bmedical\b|\bhospital\b|\bhealth\b|\bclinic\b|\bphysician\b|\bambulance\b|\bdental\b|\bradiology\b|\banesthesia\b|\bemergency\b/i.test(`${tradeline.creditor} ${tradeline.originalCreditor} ${tradeline.accountType} ${tradeline.remarks}`);
+      if (isMedical) {
+        const bal = tradeline.balance ?? 0;
+        if (bal === 0 || /\bpaid\b|\bsettled\b/i.test(statusAndRemarks)) {
+          add({
+            id: `${id}:medical-paid`,
+            tradelineId: id,
+            severity: "delete",
+            pressure: 5,
+            category: "status",
+            title: "Paid medical collection is still reporting",
+            plain: `${name} appears to be a paid medical collection. The three nationwide bureaus voluntarily exclude paid medical collections.`,
+            facts: stampFacts([["Original creditor", tradeline.originalCreditor], ["Balance", tradeline.balance], ["Status", tradeline.status]]),
+            law: `${LAW_ACCURACY2} Under the nationwide credit bureaus' medical-debt reporting policy, paid medical collections are removed.`,
+            demand: "Request immediate deletion of this paid medical collection."
+          });
+        } else if (bal > 0 && bal < 500) {
+          add({
+            id: `${id}:medical-under-500`,
+            tradelineId: id,
+            severity: "delete",
+            pressure: 5,
+            category: "status",
+            title: "Medical collection under $500 is reporting",
+            plain: `${name} appears to be a medical collection for ${money(bal)}. The three nationwide bureaus voluntarily exclude medical collections with an initial balance under $500.`,
+            facts: stampFacts([["Original creditor", tradeline.originalCreditor], ["Balance", tradeline.balance], ["Original amount", tradeline.originalAmount]]),
+            law: `${LAW_ACCURACY2} Under the nationwide credit bureaus' medical-debt reporting policy, medical collections under $500 are excluded.`,
+            demand: "Request deletion of this medical collection under $500."
+          });
+        } else if (reportDate && (dofd || opened)) {
+          const refDate = dofd || opened;
+          if (reportDate.getTime() - refDate.getTime() < 864e5 * 365) {
+            add({
+              id: `${id}:medical-under-1yr`,
+              tradelineId: id,
+              severity: "correct",
+              pressure: 4,
+              category: "dates",
+              confidence: "verify",
+              mail: false,
+              title: "Medical collection appears less than one year old",
+              plain: `${name} appears to be a medical collection less than one year after ${formatDate(dofd ? tradeline.dofd : tradeline.dateOpened)}. The nationwide bureaus observe a one-year waiting period before reporting unpaid medical debt.`,
+              facts: stampFacts([["Original creditor", tradeline.originalCreditor], ["Reference date", dofd ? tradeline.dofd : tradeline.dateOpened], ["Report date", tradeline.reportDate || file.reportDate]]),
+              law: LAW_ACCURACY2,
+              demand: "Verify the date of service and insurance billing status; request removal if within the one-year waiting period."
+            });
+          }
+        }
+      }
+    }
+    const newest = history.filter((row) => !row.uncertain && row.code && row.code !== "ND").at(-1);
+    if (/current|pays as agreed|paid as agreed/i.test(tradeline.status) && history.some((row) => !row.uncertain && (severity(row.code) ?? 0) >= 1) && newest && (severity(newest.code) ?? 0) >= 1) {
+      add({
+        id: `${id}:current-with-lates`,
+        tradelineId: id,
+        severity: "correct",
+        pressure: 4,
+        category: "status",
+        title: "Current status disagrees with late payment history",
+        plain: `${name} is "${tradeline.status}", but the newest coded month ${newest.ym} is ${newest.code}.`,
+        facts: stampFacts([["Status", tradeline.status], ["Newest history", `${newest.ym}:${newest.code}`]]),
+        law: LAW_ACCURACY2,
+        demand: "Correct the status or the payment history so they describe the same account."
+      });
+    }
+    if ((tradeline.isChargeOff || CHARGE_OFF_RE.test(tradeline.status)) && history.length >= 3 && history.every((row) => !row.uncertain && (row.code === "OK" || row.code === "ND"))) {
+      add({
+        id: `${id}:chargeoff-all-ok`,
+        tradelineId: id,
+        severity: "delete",
+        pressure: 4,
+        category: "status",
+        title: "Charge-off status with an all-current payment history",
+        plain: `${name} is reported as a charge-off, but every coded history month is current or blank.`,
+        facts: stampFacts([["Status", tradeline.status], ["History months", history.map((row) => `${row.ym}:${row.code}`).join(", ")]]),
+        law: LAW_ACCURACY2,
+        demand: "Delete or correct the tradeline unless the furnisher produces a history that actually shows the charge-off."
+      });
+    }
+    if (dofd && reportDate && negative) {
+      const deadline = reportingDeadline(dofd);
+      if (reportDate.getTime() > deadline.getTime()) {
+        add({
+          id: `${id}:obsolete-own-date`,
+          tradelineId: id,
+          severity: "delete",
+          pressure: 5,
+          category: "obsolete",
+          title: "Too old to report on this report\u2019s date",
+          plain: `${name} had a first delinquency on ${formatDate(tradeline.dofd)}. The reporting window closed ${formatDate(deadline)}. This copy is dated ${formatDate(tradeline.reportDate || file.reportDate)}.`,
+          facts: stampFacts([["DOFD", tradeline.dofd], ["Deadline", deadline.toISOString().slice(0, 10)], ["Report date", tradeline.reportDate || file.reportDate]]),
+          law: LAW_OBSOLETE2,
+          demand: "Delete the tradeline under the obsolescence rule. Do not update it. Do not re-age it."
+        });
+      }
+      const chain = uncuredChainStart(tradeline.paymentHistory);
+      if (chain && monthKeyOf(dofd) > chain) {
+        const earlierDeadline = reportingDeadline(`${chain}-01`);
+        if (reportDate.getTime() > earlierDeadline.getTime()) {
+          add({
+            id: `${id}:reage-masks-obsolete`,
+            tradelineId: id,
+            severity: "delete",
+            pressure: 5,
+            category: "obsolete",
+            title: "A later first-delinquency date hides an obsolete item",
+            plain: `${name} reports DOFD ${formatDate(tradeline.dofd)}, but the uncured late chain starts ${chain}. Using that earlier start, the item was already obsolete on ${formatDate(tradeline.reportDate || file.reportDate)}.`,
+            facts: stampFacts([["Reported DOFD", tradeline.dofd], ["History chain start", chain], ["Report date", tradeline.reportDate || file.reportDate]]),
+            law: `${LAW_DOFD2} ${LAW_OBSOLETE2}`,
+            demand: "Delete the tradeline. Do not accept a later DOFD that keeps an obsolete item alive."
+          });
+        }
+      }
+    }
+    if (removal && dofd) {
+      const deadline = reportingDeadline(dofd);
+      if (removal.getTime() > deadline.getTime() + 864e5 * 31) {
+        add({
+          id: `${id}:removal-too-late`,
+          tradelineId: id,
+          severity: "delete",
+          pressure: 4,
+          category: "obsolete",
+          title: "Scheduled removal is later than DOFD plus seven years and 180 days",
+          plain: `${name} is scheduled to remain until ${formatDate(tradeline.scheduledRemoval)}, but DOFD ${formatDate(tradeline.dofd)} only supports reporting through ${formatDate(deadline)}.`,
+          facts: stampFacts([["Scheduled removal", tradeline.scheduledRemoval], ["DOFD", tradeline.dofd], ["Statutory deadline", deadline.toISOString().slice(0, 10)]]),
+          law: LAW_OBSOLETE2,
+          demand: "Correct the scheduled removal date or delete the item when the statutory window closes."
+        });
+      }
+    }
+    if (removal && reportDate && negative && reportDate.getTime() > removal.getTime() + 864e5 * 31) {
+      add({
+        id: `${id}:past-scheduled-removal`,
+        tradelineId: id,
+        severity: "delete",
+        pressure: 5,
+        category: "obsolete",
+        title: "Item is still reporting past its own scheduled removal date",
+        plain: `${name} lists an estimated removal date of ${formatDate(tradeline.scheduledRemoval)}, which has already passed as of ${formatDate(tradeline.reportDate || file.reportDate)}.`,
+        facts: stampFacts([["Scheduled removal", tradeline.scheduledRemoval], ["Report date", tradeline.reportDate || file.reportDate]]),
+        law: LAW_OBSOLETE2,
+        demand: "Delete the obsolete tradeline immediately."
+      });
+    }
+  }
+  function addDateCheck(add, id, tradeline, kind, dola, opened, closed, reportDate, name) {
+    if (reportDate && dola.getTime() > reportDate.getTime()) {
+      add({
+        id: `${id}:dola-future`,
+        tradelineId: id,
+        severity: "delete",
+        pressure: 4,
+        category: "dates",
+        title: "Last activity is after the report date",
+        plain: `${name} lists last activity ${formatDate(tradeline.dateOfLastActivity)} on a report dated ${formatDate(tradeline.reportDate)}.`,
+        facts: stampFacts([["DOLA", tradeline.dateOfLastActivity], ["Report date", tradeline.reportDate]]),
+        law: LAW_ACCURACY2,
+        demand: "Correct the last-activity date."
+      });
+    }
+  }
+  function scanInquiryExtras(inquiries, reportDate, add) {
+    const hard = inquiries.filter((item) => item.kind !== "soft");
+    for (let i = 0; i < hard.length; i += 1) {
+      for (let j = i + 1; j < hard.length; j += 1) {
+        if (normalizeName(hard[i].name) && normalizeName(hard[i].name) === normalizeName(hard[j].name) && hard[i].date && hard[i].date === hard[j].date && hard[i].bureau === hard[j].bureau) {
+          add({
+            id: `${hard[i].id}:dup-inq-${hard[j].id}`,
+            inquiryId: hard[i].id,
+            severity: "correct",
+            pressure: 3,
+            category: "inquiry",
+            title: "Duplicate hard inquiry",
+            plain: `${hard[i].name} is listed twice as a hard inquiry on ${hard[i].date} at ${bureauName(hard[i].bureau)}.`,
+            facts: stampFacts([["Inquiry", hard[i].name], ["Date", hard[i].date], ["Bureau", hard[i].bureau]]),
+            law: LAW_ACCURACY2,
+            demand: "Delete the duplicate inquiry."
+          });
+        }
+      }
+    }
+    if (hard.length > 0) {
+      const bureau = hard[0].bureau || "unknown";
+      const summary = hard.map((h) => `${h.name} (${h.date || "no date"})`).join(", ");
+      add({
+        id: `inquiry-checklist:${bureau}`,
+        severity: "watch",
+        pressure: 1,
+        category: "inquiry",
+        confidence: "verify",
+        mail: false,
+        title: `Confirm hard inquiries at ${bureauName(bureau)}`,
+        plain: `${bureauName(bureau)} lists ${hard.length} hard inquiry(ies): ${summary}. Confirm you authorized each application. Only dispute a hard inquiry if you did not apply or authorize it.`,
+        facts: stampFacts([["Hard inquiries", summary]]),
+        law: LAW_INQUIRY,
+        demand: "Do not dispute authorized inquiries. For any unrecognized inquiry, dispute under 15 U.S.C. \xA71681b and \xA71681i."
+      });
+    }
+  }
+  function canonicalCreditor(name) {
+    const norm = normalizeName(name);
+    if (!norm) return "";
+    if (/cfna|bridgestone|credit first|bsro/.test(norm)) return "cfna";
+    if (/first premier|premier bankcard/.test(norm)) return "first premier";
+    if (/first savings/.test(norm)) return "first savings";
+    if (/child support|family support/.test(norm)) return "family support";
+    if (/self financial|self rent|renttrack/.test(norm)) return "self renttrack";
+    if (/esusu|ti communit/.test(norm)) return "esusu";
+    if (/comenity|gasbuddy/.test(norm)) return "comenity gasbuddy";
+    if (/navy federal/.test(norm)) return "navy federal";
+    if (/jefferson capital/.test(norm)) return "jefferson capital";
+    if (/capital one/.test(norm)) return "capital one";
+    if (/cb indigo|indigo/.test(norm)) return "cb indigo";
+    if (/merrick/.test(norm)) return "merrick";
+    if (/onemain/.test(norm)) return "onemain";
+    return norm;
+  }
+  function sameBureauAccount(left, right, bureauCounts) {
+    if (!left || !right) return false;
+    if (left.isCollection && right.isCollection) {
+      const lo = normalizeName(left.originalCreditor);
+      const ro = normalizeName(right.originalCreditor);
+      if (lo && ro && (lo === ro || lo.includes(ro) || ro.includes(lo))) return true;
+    }
+    const lc = canonicalCreditor(left.creditor);
+    const rc = canonicalCreditor(right.creditor);
+    if (!lc || !rc) return false;
+    const namesClose = lc === rc || lc.length >= 5 && rc.length >= 5 && (lc.includes(rc) || rc.includes(lc));
+    if (!namesClose) return false;
+    if (left.dateOpened && right.dateOpened) {
+      if (left.dateOpened === right.dateOpened) return true;
+      const leftCount2 = bureauCounts?.get(`${left.bureau}|${lc}`) ?? 2;
+      const rightCount2 = bureauCounts?.get(`${right.bureau}|${rc}`) ?? 2;
+      if (leftCount2 === 1 && rightCount2 === 1) return true;
+      return false;
+    }
+    const leftTail = last4(left.accountNumber);
+    const rightTail = last4(right.accountNumber);
+    if (leftTail && rightTail && leftTail === rightTail) return true;
+    const leftCount = bureauCounts?.get(`${left.bureau}|${lc}`) ?? 2;
+    const rightCount = bureauCounts?.get(`${right.bureau}|${rc}`) ?? 2;
+    return leftCount === 1 && rightCount === 1;
+  }
+  function sameDebt(left, right) {
+    if (!left || !right) return false;
+    const leftTail = last4(left.accountNumber);
+    const rightTail = last4(right.accountNumber);
+    const lc = canonicalCreditor(left.creditor);
+    const rc = canonicalCreditor(right.creditor);
+    if (leftTail && rightTail && leftTail === rightTail && lc && rc && lc === rc) return true;
+    if (lc && rc && lc === rc && left.dateOpened && right.dateOpened && left.dateOpened === right.dateOpened) return true;
+    const leftOrig = normalizeName(left.originalCreditor);
+    const rightOrig = normalizeName(right.originalCreditor);
+    if (left.isCollection && right.isCollection && leftOrig && leftOrig === rightOrig && leftOrig.length > 3) return true;
+    return false;
+  }
+  function latestByBureau(tradelines) {
+    const map = /* @__PURE__ */ new Map();
+    for (const tradeline of tradelines) {
+      const canon = canonicalCreditor(tradeline.creditor);
+      const orig = tradeline.isCollection ? normalizeName(tradeline.originalCreditor) : "";
+      const key = `${tradeline.bureau}|${canon}|${orig}|${tradeline.dateOpened || ""}|${last4(tradeline.accountNumber) || tradeline.id}`;
+      const current = map.get(key);
+      if (!current || String(tradeline.reportDate || "") >= String(current.reportDate || "")) map.set(key, tradeline);
+    }
+    return [...map.values()];
+  }
+  function sameMonthPrecision(a, b) {
+    if (!a || !b) return false;
+    return String(a).slice(0, 7) === String(b).slice(0, 7) && (String(a).endsWith("-01") || String(b).endsWith("-01"));
+  }
+  function scanCrossBureau(file, add) {
+    const latest = latestByBureau(file.tradelines || []);
+    const bureauCounts = /* @__PURE__ */ new Map();
+    for (const item of latest) {
+      const k = `${item.bureau}|${canonicalCreditor(item.creditor)}`;
+      bureauCounts.set(k, (bureauCounts.get(k) || 0) + 1);
+    }
+    const groups = [];
+    for (const item of latest) {
+      const group = groups.find((g) => g.every((existing) => existing.bureau !== item.bureau) && g.some((existing) => sameBureauAccount(existing, item, bureauCounts)));
+      if (group) group.push(item);
+      else groups.push([item]);
+    }
+    for (const group of groups) {
+      if (group.length < 2) continue;
+      const order = { equifax: 0, transunion: 1, experian: 2 };
+      group.sort((a, b) => (order[a.bureau] ?? 9) - (order[b.bureau] ?? 9));
+      const materialClashes = [];
+      const minorClashes = [];
+      let anyUncertainHistory = false;
+      for (let i = 0; i < group.length; i += 1) {
+        for (let j = i + 1; j < group.length; j += 1) {
+          const left = group[i];
+          const right = group[j];
+          const pairTag = `${bureauName(left.bureau)} vs ${bureauName(right.bureau)}`;
+          const leftNoStatus = /\bno status\b/i.test(left.status || "");
+          const rightNoStatus = /\bno status\b/i.test(right.status || "");
+          if (left.balance != null && right.balance != null) {
+            const gap = Math.abs(left.balance - right.balance);
+            const scale = Math.max(Math.abs(left.balance), Math.abs(right.balance), 1);
+            const zeroVsNonZero = left.balance === 0 !== (right.balance === 0);
+            if (zeroVsNonZero || gap > Math.max(50, scale * 0.05)) {
+              materialClashes.push(`balance (${pairTag}): ${money(left.balance)} vs ${money(right.balance)}`);
+            }
+          } else if (left.balance == null && leftNoStatus && (right.balance ?? 0) > 0 || right.balance == null && rightNoStatus && (left.balance ?? 0) > 0) {
+            materialClashes.push(`balance (${pairTag}): ${left.balance == null ? "blank" : money(left.balance)} vs ${right.balance == null ? "blank" : money(right.balance)}`);
+          }
+          if (left.pastDue != null && right.pastDue != null) {
+            const gap = Math.abs(left.pastDue - right.pastDue);
+            const scale = Math.max(Math.abs(left.pastDue), Math.abs(right.pastDue), 1);
+            if (left.pastDue === 0 !== (right.pastDue === 0) || gap > Math.max(50, scale * 0.05)) {
+              materialClashes.push(`past due (${pairTag}): ${money(left.pastDue)} vs ${money(right.pastDue)}`);
+            }
+          }
+          if (left.creditLimit != null && right.creditLimit != null) {
+            const gap = Math.abs(left.creditLimit - right.creditLimit);
+            const scale = Math.max(Math.abs(left.creditLimit), Math.abs(right.creditLimit), 1);
+            if (gap > Math.max(50, scale * 0.05)) {
+              const closedZeroLimit = (left.isClosed || right.isClosed) && (left.isChargeOff || right.isChargeOff) && (left.creditLimit === 0 || right.creditLimit === 0);
+              if (closedZeroLimit) minorClashes.push(`closed limit (${pairTag}): ${money(left.creditLimit)} vs ${money(right.creditLimit)}`);
+              else materialClashes.push(`limit (${pairTag}): ${money(left.creditLimit)} vs ${money(right.creditLimit)}`);
+            }
+          }
+          if (left.highBalance != null && right.highBalance != null) {
+            const gap = Math.abs(left.highBalance - right.highBalance);
+            const scale = Math.max(Math.abs(left.highBalance), Math.abs(right.highBalance), 1);
+            if (gap > Math.max(50, scale * 0.05)) {
+              materialClashes.push(`high balance (${pairTag}): ${money(left.highBalance)} vs ${money(right.highBalance)}`);
+            }
+          }
+          if (left.dateOpened && right.dateOpened && left.dateOpened !== right.dateOpened) {
+            if (sameMonthPrecision(left.dateOpened, right.dateOpened)) {
+              minorClashes.push(`opened (${pairTag}): ${left.dateOpened} vs ${right.dateOpened}`);
+            } else {
+              materialClashes.push(`opened (${pairTag}): ${left.dateOpened} vs ${right.dateOpened}`);
+            }
+          }
+          if (left.dateClosed && right.dateClosed) {
+            if (sameMonthPrecision(left.dateClosed, right.dateClosed)) {
+            } else if (left.dateClosed !== right.dateClosed) {
+              materialClashes.push(`closed (${pairTag}): ${left.dateClosed} vs ${right.dateClosed}`);
+            }
+          }
+          if (left.dofd && right.dofd && left.dofd !== right.dofd) {
+            materialClashes.push(`DOFD (${pairTag}): ${left.dofd} vs ${right.dofd}`);
+          }
+          const checkRemovalVsDofd = (dofdSide, remSide) => {
+            if (!dofdSide.dofd || !remSide.scheduledRemoval) return;
+            const deadline = reportingDeadline(dofdSide.dofd);
+            const remDate = parseDate(remSide.scheduledRemoval);
+            if (deadline && remDate && remDate.getTime() > deadline.getTime() + 864e5 * 31) {
+              materialClashes.push(`scheduled removal (${bureauName(remSide.bureau)} ${remSide.scheduledRemoval}) exceeds 7yr+180d from ${bureauName(dofdSide.bureau)} DOFD (${dofdSide.dofd})`);
+            }
+          };
+          checkRemovalVsDofd(left, right);
+          checkRemovalVsDofd(right, left);
+          if (left.dateOfLastPayment && right.dateOfLastPayment && left.dateOfLastPayment !== right.dateOfLastPayment) {
+            if (sameMonthPrecision(left.dateOfLastPayment, right.dateOfLastPayment)) {
+              minorClashes.push(`last payment (${pairTag}): ${left.dateOfLastPayment} vs ${right.dateOfLastPayment}`);
+            } else {
+              materialClashes.push(`last payment (${pairTag}): ${left.dateOfLastPayment} vs ${right.dateOfLastPayment}`);
+            }
+          }
+          const lb = statusBucket(left.status, left);
+          const rb = statusBucket(right.status, right);
+          if (lb !== "unknown" && rb !== "unknown" && lb !== rb) {
+            materialClashes.push(`status (${pairTag}): "${left.status || "blank"}" vs "${right.status || "blank"}"`);
+          }
+          const histRes = historyConflicts(left, right);
+          if (histRes.confirmed.length) {
+            materialClashes.push(`payment history (${pairTag}): ${histRes.confirmed.slice(0, 6).join(", ")}`);
+          } else if (histRes.uncertain.length) {
+            anyUncertainHistory = true;
+            minorClashes.push(`possible payment history (${pairTag}, verify OCR): ${histRes.uncertain.slice(0, 4).join(", ")}`);
+          }
+        }
+      }
+      const primary = group[0];
+      const anyDerogatory = group.some((t) => t.isChargeOff || t.isCollection || statusBucket(t.status, t) === "chargeoff" || statusBucket(t.status, t) === "collection" || statusBucket(t.status, t) === "late");
+      const asOfList = group.map((t) => `${bureauName(t.bureau)} as of ${t.dateReported || t.reportDate || "unknown"}`).join("; ");
+      const bureausList = group.map((t) => bureauName(t.bureau)).join(" / ");
+      if (materialClashes.length) {
+        add({
+          id: `${primary.id}:cross-group-${group.map((g) => g.bureau).join("-")}`,
+          tradelineId: primary.id,
+          severity: anyDerogatory ? "delete" : "correct",
+          pressure: anyDerogatory ? 5 : 3,
+          category: "cross",
+          confidence: "high",
+          mail: true,
+          title: anyDerogatory ? "Bureaus disagree on the same derogatory account" : "Bureaus disagree on a positive account (request correction)",
+          plain: `${bureausList} do not match on ${primary.creditor}: ${materialClashes.join("; ")}.`,
+          facts: `Matched ${group.map((g) => `${bureauName(g.bureau)} "${g.creditor}"`).join(" | ")}. Reporting dates: ${asOfList}. ${materialClashes.join("; ")}.`,
+          law: `${LAW_ACCURACY2} ${LAW_REINVEST}`,
+          demand: anyDerogatory ? "Correct this tradeline to one verified set of facts matching the payment grid, or delete it if it cannot be verified." : "Correct the inaccurate field(s) so all bureaus match; do NOT delete a positive account in good standing."
+        });
+      } else if (minorClashes.length) {
+        add({
+          id: `${primary.id}:cross-minor-${group.map((g) => g.bureau).join("-")}`,
+          tradelineId: primary.id,
+          severity: "watch",
+          pressure: 2,
+          category: "cross",
+          confidence: "verify",
+          mail: false,
+          title: anyUncertainHistory ? "Possible cross-bureau history difference (verify against PDF)" : "Minor cross-bureau formatting difference (verify)",
+          plain: `${bureausList} show minor differences on ${primary.creditor}: ${minorClashes.join("; ")}.`,
+          facts: `Reporting dates: ${asOfList}. ${minorClashes.join("; ")}.`,
+          law: LAW_ACCURACY2,
+          demand: "Verify against your original report PDF before mailing; do not dispute minor formatting or month-precision differences alone."
+        });
+      }
+    }
+  }
+  function statusBucket(status, tradeline) {
+    const text = String(status ?? "").toLowerCase();
+    const remarks = String(tradeline?.remarks ?? "").toLowerCase();
+    const combined = `${text} ${remarks}`;
+    if (/\bno status\b/.test(text)) return "nostatus";
+    if (CHARGE_OFF_RE.test(text) || tradeline?.isChargeOff) return "chargeoff";
+    if (/\bcollect(?:ion)?\b/.test(text) || tradeline?.isCollection) return "collection";
+    if (/\btransfer(?:red)?\b|\bsold\b|purchased by/.test(combined)) return "closed";
+    if (/\bpaid\b|\bclosed\b|\bsettled\b/.test(text) || tradeline?.isClosed) return "closed";
+    if (/\b(30|60|90|120|150|180)\s*(?:days?|dpd|past due|late)\b|\bpast due\b|\bdelinq/.test(text.replace(/\$0(?:\.00)?\s*past\s+due/gi, ""))) return "late";
+    if (/never late|current|agreed|open/.test(text)) return "current";
+    return "unknown";
+  }
+  function historyConflicts(leftTl, rightTl) {
+    const a = new Map(sortedHistory(leftTl.paymentHistory).map((row) => [row.ym, row]));
+    const b = new Map(sortedHistory(rightTl.paymentHistory).map((row) => [row.ym, row]));
+    const confirmed = [];
+    const uncertain = [];
+    for (const [ym, rowA] of a) {
+      if (!b.has(ym)) continue;
+      const rowB = b.get(ym);
+      const codeA = rowA.code;
+      const codeB = rowB.code;
+      if (!codeA || !codeB || codeA === "ND" || codeB === "ND") continue;
+      if (codeA === codeB) continue;
+      if (leftTl.bureau === "transunion" && codeA === "120" && (codeB === "150" || codeB === "180") || rightTl.bureau === "transunion" && codeB === "120" && (codeA === "150" || codeA === "180")) {
+        continue;
+      }
+      const label = `${ym} ${codeA} vs ${codeB}`;
+      if (rowA.uncertain || rowB.uncertain) uncertain.push(label);
+      else confirmed.push(label);
+    }
+    return { confirmed, uncertain };
+  }
+  function scanMultiMonth(file, add) {
+    const groups = [];
+    for (const tradeline of file.tradelines || []) {
+      const group = groups.find((items) => items[0].bureau === tradeline.bureau && (sameDebt(items[0], tradeline) || sameDebt(tradeline, items[0])));
+      if (group) group.push(tradeline);
+      else groups.push([tradeline]);
+    }
+    for (const group of groups) {
+      const ordered = [...group].sort((a, b) => String(a.reportDate || "").localeCompare(String(b.reportDate || "")));
+      for (let i = 1; i < ordered.length; i += 1) {
+        const older = ordered[i - 1];
+        const newer = ordered[i];
+        if (!older.reportDate || !newer.reportDate || older.reportDate === newer.reportDate) continue;
+        for (const field of [
+          ["dofd", "DOFD"],
+          ["scheduledRemoval", "Scheduled removal"],
+          ["dateOpened", "Date opened"]
+        ]) {
+          const oldValue = older[field[0]];
+          const newValue = newer[field[0]];
+          if (oldValue && newValue && newValue > oldValue) {
+            add({
+              id: `${newer.id}:shift-${field[0]}-${older.id}`,
+              tradelineId: newer.id,
+              severity: "delete",
+              pressure: 5,
+              category: "reage",
+              title: `${field[1]} moved forward between reports`,
+              plain: `${labelOf2(newer)} moved ${field[1]} from ${oldValue} on the ${older.reportDate} report to ${newValue} on the ${newer.reportDate} report.`,
+              facts: stampFacts([["Older report", older.reportDate], [`Older ${field[1]}`, oldValue], ["Newer report", newer.reportDate], [`Newer ${field[1]}`, newValue]]),
+              law: `${LAW_DOFD2} ${LAW_ACCURACY2}`,
+              demand: "Delete or correct the newer date. A later delinquency or removal date can illegally re-age the item."
+            });
+          }
+        }
+        const flips = [];
+        const oldHist = new Map(sortedHistory(older.paymentHistory).map((row) => [row.ym, row]));
+        for (const row of sortedHistory(newer.paymentHistory)) {
+          if (row.uncertain) continue;
+          const previous = oldHist.get(row.ym);
+          if (!previous || previous.uncertain || previous.code === "ND" || row.code === "ND") continue;
+          if ((previous.code === "OK" || previous.code === "PP") && (severity(row.code) ?? 0) >= 1) {
+            flips.push(`${row.ym} ${previous.code}\u2192${row.code}`);
+          }
+        }
+        if (flips.length) {
+          add({
+            id: `${newer.id}:history-backfill-${older.id}`,
+            tradelineId: newer.id,
+            severity: "delete",
+            pressure: 5,
+            category: "reage",
+            title: "Payment history was back-filled from current to late",
+            plain: `${labelOf2(newer)} changed previously current months to late or charge-off: ${flips.join(", ")}.`,
+            facts: stampFacts([["Older report", older.reportDate], ["Newer report", newer.reportDate], ["Flipped months", flips.join(", ")]]),
+            law: LAW_ACCURACY2,
+            demand: "Restore the earlier current codes or delete the rewritten months."
+          });
+        }
+      }
+    }
+    const collections = (file.tradelines || []).filter((item) => item.isCollection);
+    const byBureau = /* @__PURE__ */ new Map();
+    for (const item of collections) {
+      const key = item.bureau;
+      if (!byBureau.has(key)) byBureau.set(key, []);
+      byBureau.get(key).push(item);
+    }
+    for (const [bureau, items] of byBureau) {
+      const dates = [...new Set((file.reports || []).filter((report) => report.bureau === bureau || report.bureau === "mixed").map((report) => report.reportDate).concat(items.map((item) => item.reportDate)).filter(Boolean))].sort();
+      if (dates.length < 2) continue;
+      for (let i = 1; i < dates.length; i += 1) {
+        const olderDate = dates[i - 1];
+        const newerDate = dates[i];
+        const older = items.filter((item) => item.reportDate === olderDate);
+        const newer = items.filter((item) => item.reportDate === newerDate);
+        for (const item of newer) {
+          const existed = older.some((prior) => sameDebt(prior, item) || sameDebt(item, prior));
+          if (!existed) {
+            add({
+              id: `${item.id}:zombie-${olderDate}-${newerDate}`,
+              tradelineId: item.id,
+              severity: "watch",
+              pressure: 3,
+              category: "duplicate",
+              confidence: "verify",
+              mail: false,
+              title: "Collection appeared on a newer report (check for reinsertion)",
+              plain: `${labelOf2(item)} is on the ${newerDate} report and was not on the ${olderDate} report. If it was previously deleted after a dispute, reinsertion without written notice violates \xA71681i(a)(5)(B).`,
+              facts: stampFacts([["Older report", olderDate], ["Newer report", newerDate], ["Collector", item.creditor], ["Original creditor", item.originalCreditor], ["Opened", item.dateOpened]]),
+              law: LAW_REINSERT,
+              demand: "Only cite reinsertion if this item was previously deleted after a dispute; otherwise verify the debt and DOFD."
+            });
+          }
+        }
+      }
+    }
+  }
+  function normalizeNameTokens(name) {
+    return String(name || "").toUpperCase().replace(/[^A-Z\s]/g, "").trim().split(/\s+/).filter(Boolean);
+  }
+  function namesCompatible(a, b) {
+    const ta = normalizeNameTokens(a);
+    const tb = normalizeNameTokens(b);
+    if (ta.length < 2 || tb.length < 2) return ta.join(" ") === tb.join(" ");
+    if (ta[0] !== tb[0] || ta[ta.length - 1] !== tb[tb.length - 1]) return false;
+    if (ta.length === 2 || tb.length === 2) return true;
+    return ta[1][0] === tb[1][0];
+  }
+  function normalizeAddressKey(addr) {
+    return String(addr || "").toUpperCase().replace(/(\d{5})-\d{4}\b/g, "$1").replace(/[^A-Z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  }
+  function scanPersonal(file, add) {
+    const rawNames = [...new Set((file.personal?.names || []).map((name) => name.trim()).filter(Boolean))];
+    const distinctNames = [];
+    for (const n of rawNames) {
+      if (!distinctNames.some((existing) => namesCompatible(existing, n))) distinctNames.push(n);
+    }
+    if (distinctNames.length > 1) {
+      add({
+        id: "personal:names",
+        severity: "watch",
+        pressure: 1,
+        category: "personal",
+        confidence: "verify",
+        mail: false,
+        title: "Distinct name or alias variations on the loaded reports",
+        plain: `The loaded reports list distinct name forms: ${rawNames.join(" | ")}. Confirm each alias is yours so a bureau does not mix another person's file with yours.`,
+        facts: stampFacts([["Names", rawNames.join(" | ")]]),
+        law: LAW_ACCURACY2,
+        demand: "Review this checklist and ask bureaus to remove any name or alias that is not yours."
+      });
+    }
+    const rawAddresses = [...new Set((file.personal?.addresses || []).map((item) => item.trim()).filter(Boolean))];
+    const dedupMap = /* @__PURE__ */ new Map();
+    for (const addr of rawAddresses) {
+      const key = normalizeAddressKey(addr);
+      if (!dedupMap.has(key)) dedupMap.set(key, addr);
+    }
+    const uniqueAddresses = [...dedupMap.values()];
+    if (uniqueAddresses.length > 3) {
+      add({
+        id: "personal:addresses",
+        severity: "watch",
+        pressure: 1,
+        category: "personal",
+        confidence: "verify",
+        mail: false,
+        title: "Multiple addresses listed on the loaded reports",
+        plain: `${uniqueAddresses.length} distinct addresses were read: ${uniqueAddresses.join(" | ")}. Confirm each one is yours before disputing accounts.`,
+        facts: stampFacts([["Distinct addresses", uniqueAddresses.length], ["List", uniqueAddresses.join(" | ")]]),
+        law: LAW_ACCURACY2,
+        demand: "Confirm which addresses are yours; request removal of any unfamiliar or incorrect address."
+      });
+    }
+    const reports = (file.reports || []).filter((r) => r.personal);
+    const dobs = [...new Set(reports.map((r) => r.personal.dob).filter(Boolean))];
+    const fullDobs = dobs.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
+    const dobYears = [...new Set(dobs.map((d) => String(d).slice(0, 4)))];
+    if (fullDobs.length > 1 || dobYears.length > 1) {
+      add({
+        id: "personal:dob-mismatch",
+        severity: "correct",
+        pressure: 4,
+        category: "personal",
+        confidence: "verify",
+        mail: false,
+        title: "Date of birth differs across loaded reports",
+        plain: `Loaded reports show different dates or years of birth: ${dobs.join(" | ")}. A wrong DOB is a strong mixed-file indicator.`,
+        facts: stampFacts([["DOBs", dobs.join(" | ")]]),
+        law: LAW_ACCURACY2,
+        demand: "Verify your date of birth at each bureau and demand immediate correction of any mismatch."
+      });
+    }
+    const ssnLast4s = [...new Set(reports.map((r) => r.personal.ssn).filter(Boolean).map((s) => String(s).replace(/\D/g, "").slice(-4)).filter((s) => s.length === 4))];
+    if (ssnLast4s.length > 1) {
+      add({
+        id: "personal:ssn-mismatch",
+        severity: "correct",
+        pressure: 5,
+        category: "personal",
+        confidence: "verify",
+        mail: false,
+        title: "Masked SSN last 4 digits differ across loaded reports",
+        plain: `Loaded reports show different SSN last-4 digits: ${ssnLast4s.join(" | ")}. Confirm immediately for mixed-file or identity-theft risk.`,
+        facts: stampFacts([["SSN last 4", ssnLast4s.join(" | ")]]),
+        law: LAW_ACCURACY2,
+        demand: "Contact the bureau reporting the wrong SSN immediately to correct your identifier."
+      });
+    }
+  }
+  function scanPublicRecords(file, add) {
+    const reportDate = parseDate(file.reportDate);
+    const records = file.publicRecords || [];
+    const discharged = records.some((record) => record.type === "bankruptcy" && /discharged/i.test(record.status || ""));
+    for (const record of records) {
+      if (record.type !== "bankruptcy") continue;
+      const filed = parseDate(record.filed);
+      const removal = parseDate(record.scheduledRemoval);
+      const maxYears = record.chapter === 13 ? 7 : 10;
+      if (filed && reportDate) {
+        const deadline = new Date(Date.UTC(filed.getUTCFullYear() + maxYears, filed.getUTCMonth(), filed.getUTCDate()));
+        if (reportDate.getTime() > deadline.getTime()) {
+          add({
+            id: `bk-obsolete-${record.bureau}-${record.filed}`,
+            severity: "delete",
+            pressure: 5,
+            category: "obsolete",
+            title: "Bankruptcy is past its reporting limit",
+            plain: `${bureauName(record.bureau)} lists a${record.chapter ? ` Chapter ${record.chapter}` : ""} bankruptcy filed ${formatDate(record.filed)}, past the ${maxYears}-year limit (${formatDate(deadline.toISOString().slice(0, 10))}).`,
+            facts: stampFacts([["Bureau", record.bureau], ["Chapter", record.chapter], ["Filed", record.filed], ["Report date", file.reportDate]]),
+            law: LAW_BK_OBSOLETE,
+            demand: "Delete the obsolete bankruptcy public record immediately."
+          });
+        }
+      }
+      if (removal && reportDate && reportDate.getTime() > removal.getTime() + 864e5 * 31) {
+        add({
+          id: `bk-past-removal-${record.bureau}-${record.scheduledRemoval}`,
+          severity: "delete",
+          pressure: 5,
+          category: "obsolete",
+          title: "Bankruptcy is reporting past its scheduled removal date",
+          plain: `${bureauName(record.bureau)} lists a bankruptcy scheduled for removal ${formatDate(record.scheduledRemoval)}, which has already passed.`,
+          facts: stampFacts([["Bureau", record.bureau], ["Scheduled removal", record.scheduledRemoval], ["Report date", file.reportDate]]),
+          law: LAW_BK_OBSOLETE,
+          demand: "Delete the obsolete bankruptcy public record immediately."
+        });
+      }
+    }
+    if (!discharged) return;
+    for (const tradeline of file.tradelines || []) {
+      if ((tradeline.balance ?? 0) > 0 && tradeline.dischargedBankruptcy) {
+        add({
+          id: `${tradeline.id}:bk-balance`,
+          tradelineId: tradeline.id,
+          severity: "delete",
+          pressure: 5,
+          category: "status",
+          title: "Discharged bankruptcy still shows a balance",
+          plain: `${labelOf2(tradeline)} still shows ${money(tradeline.balance)} after a discharged bankruptcy on the file.`,
+          facts: stampFacts([["Balance", tradeline.balance], ["Public record", "bankruptcy discharged"]]),
+          law: LAW_ACCURACY2,
+          demand: "Correct the balance to zero with the bankruptcy remark, or delete the tradeline."
+        });
+      }
+    }
   }
 
   // src/parsers/equifax.mjs
@@ -29946,8 +30259,8 @@ Chester, PA 19016`,
     const lines = source.split("\n").map((line) => line.trim()).filter((line, index, all) => line || all[index - 1]);
     const reportDate = detectEquifaxDate(source);
     const consumerName = detectEquifaxName(lines);
-    const personal = extractEquifaxPersonal(lines, consumerName);
-    const tradelines = extractEquifaxAccounts(lines, layoutPages, reportDate);
+    const personal = extractEquifaxPersonal(source, lines, consumerName);
+    const tradelines = extractEquifaxAccounts(lines, layoutPages, reportDate, consumerName);
     const inquiries = extractEquifaxInquiries(lines, reportDate);
     const publicRecords = extractEquifaxPublicRecords(source);
     const warnings = [];
@@ -29977,19 +30290,75 @@ Chester, PA 19016`,
     }
     return "";
   }
-  function extractEquifaxPersonal(lines, consumerName) {
+  function extractEquifaxPersonal(rawSource, lines, consumerName) {
     const names = consumerName ? [consumerName] : [];
     const addresses = [];
-    for (const line of lines) {
-      if (/\d.+(AVE|ST|RD|BLVD|DR|LN|CT|WAY|BOX).+\b[A-Z]{2}\b\s+\d{5}/i.test(line) && !/Date Reported/i.test(line)) {
-        addresses.push(clean(line.split("|")[0]));
+    const employers = [];
+    const rawLines = rawSource.split("\n");
+    const summaryIdx = rawLines.findIndex((line) => /^\s*Summary\s*$/i.test(line));
+    const start = rawLines.findIndex((line, idx) => idx > Math.max(0, summaryIdx) && /^\s*Personal Information\s*$/i.test(line));
+    const end = rawLines.findIndex((line, idx) => idx > Math.max(0, start) && /^\s*(Credit Accounts|Consumer Statement:?)\s*$/i.test(line));
+    if (start < 0) return { names, addresses, employers, dob: null, ssn: null };
+    const section = rawLines.slice(start + 1, end > start ? end : Math.min(rawLines.length, start + 50));
+    const sectionText = section.join("\n");
+    const dob = iso((sectionText.match(/Date of Birth:\s*(\d{1,2}\/\d{1,2}\/\d{4})/i) || [])[1] || "");
+    const ssn = ((sectionText.match(/Social Security Number:\s*([X*\d-]{7,11})/i) || [])[1] || "").trim();
+    for (let i = 0; i < section.length; i += 1) {
+      const rawLine = section[i];
+      const line = rawLine.trim();
+      if (!line || skipNoise(line) || /^Prepared for:?$/i.test(line)) continue;
+      const leftCol = clean(rawLine.split(/\s{3,}/)[0] || "").replace(/,?\s+None\s*$/i, "");
+      if (/\d.+(AVE|ST|RD|BLVD|DR|LN|CT|WAY|PKWY|CIR|PL|TER|TRL|APT|UNIT).+\b[A-Z]{2}\b\s+\d{5}/i.test(leftCol)) {
+        addresses.push(clean(leftCol.split("|")[0]));
+        continue;
+      }
+      if (/^\d+\s+[A-Z0-9 .#-]+(AVE|ST|RD|BLVD|DR|LN|CT|WAY|PKWY|CIR|PL|TER|TRL|UNIT|APT)\b/i.test(leftCol)) {
+        const nextRaw = section[i + 1] || "";
+        const nextLeft = clean(nextRaw.split(/\s{3,}/)[0] || "").replace(/,?\s+None\s*$/i, "");
+        const next2Raw = section[i + 2] || "";
+        const next2Left = clean(next2Raw.split(/\s{3,}/)[0] || "").replace(/,?\s+None\s*$/i, "");
+        if (/\b[A-Z]{2}\s+\d{5}/.test(nextLeft)) {
+          addresses.push(clean(`${leftCol.replace(/,\s*$/, "")}, ${nextLeft}`));
+          i += 1;
+          continue;
+        }
+        if (/\b[A-Z]{2}$/.test(leftCol) && /^\d{5}(?:-\d{4})?$/.test(nextLeft)) {
+          addresses.push(clean(`${leftCol} ${nextLeft}`));
+          i += 1;
+          continue;
+        }
+        if (/\b[A-Z]{2}$/.test(nextLeft) && /^\d{5}(?:-\d{4})?$/.test(next2Left)) {
+          addresses.push(clean(`${leftCol.replace(/,\s*$/, "")}, ${nextLeft} ${next2Left}`));
+          i += 2;
+          continue;
+        }
+      }
+      if (/^Former Name\(s\):/i.test(line)) {
+        for (let k = i + 1; k < Math.min(section.length, i + 6); k += 1) {
+          const row = section[k];
+          if (!row.trim() || /^Former Address/i.test(row.trim())) break;
+          const cols = row.trim().split(/\s{3,}/).map((c) => clean(c)).filter(Boolean);
+          if (k === i + 1 && cols[0] && !/^None$/i.test(cols[0]) && /^[A-Z][A-Z .'-]{3,}$/.test(cols[0])) {
+            names.push(cols[0]);
+          }
+          const empCand = cols.length >= 2 ? cols[1] : /-\s*(Current|Former)$/i.test(cols[0] || "") ? cols[0] : "";
+          if (empCand && !/^(None|Current|Former)$/i.test(empCand) && empCand.length > 3) {
+            employers.push(empCand.replace(/\s*-\s*(Current|Former)?\s*$/i, "").trim());
+          }
+        }
       }
     }
-    return { names: [...new Set(names)], addresses: [...new Set(addresses)].slice(0, 12) };
+    return {
+      names: [...new Set(names.filter(Boolean))],
+      addresses: [...new Set(addresses)].slice(0, 12),
+      employers: [...new Set(employers.filter(Boolean))],
+      dob: dob || null,
+      ssn: ssn || null
+    };
   }
-  function extractEquifaxAccounts(lines, layoutPages, reportDate) {
+  function extractEquifaxAccounts(lines, layoutPages, reportDate, consumerName = "") {
     const start = lines.findIndex((line) => /^Credit Accounts$/i.test(line));
-    const end = lines.findIndex((line, index) => index > start && /^Inquiries$/i.test(line));
+    const end = lines.findIndex((line, index) => index > start && /^(Bankruptcy|Inquiries)$/i.test(line));
     const slice = lines.slice(start >= 0 ? start + 1 : 0, end >= 0 ? end : lines.length);
     const blocks = [];
     let current = null;
@@ -30000,13 +30369,14 @@ Chester, PA 19016`,
     for (let i = 0; i < slice.length; i += 1) {
       const line = slice[i];
       if (!line || skipNoise(line) || /^Prepared for:?$/i.test(line) || /^Credit Accounts$/i.test(line)) continue;
+      if (consumerName && clean(line).toUpperCase() === clean(consumerName).toUpperCase()) continue;
       if (/^Account Number:/i.test(line)) {
-        const creditor = findCreditorBefore(slice, i);
-        if (!current || creditor && current.creditor !== creditor || current.lines.some((item) => /^Account Number:/i.test(item))) {
+        const heading2 = findCreditorBefore(slice, i, consumerName);
+        if (!current || heading2.creditor && current.creditor !== heading2.creditor || current.lines.some((item) => /^Account Number:/i.test(item))) {
           push();
-          current = { creditor: creditor || "Unnamed account", lines: [] };
+          current = { creditor: heading2.creditor || "Unnamed account", headingClosed: heading2.headingClosed, lines: [] };
         }
-        const reported = slice.slice(Math.max(0, i - 3), i).reverse().find((item) => /Date Reported:/i.test(item));
+        const reported = slice.slice(Math.max(0, i - 4), i).reverse().find((item) => /Date Reported:/i.test(item));
         if (reported) current.lines.push(reported);
         current.lines.push(line);
         continue;
@@ -30014,24 +30384,28 @@ Chester, PA 19016`,
       if (current) current.lines.push(line);
     }
     push();
-    return blocks.map((block) => tradelineFromEquifaxBlock(block, layoutPages, reportDate)).filter(Boolean);
+    return blocks.map((block, blockIdx) => tradelineFromEquifaxBlock(block, layoutPages, reportDate, blockIdx)).filter(Boolean);
   }
-  function findCreditorBefore(lines, accountIndex) {
-    for (let i = accountIndex - 1; i >= Math.max(0, accountIndex - 6); i -= 1) {
+  function findCreditorBefore(lines, accountIndex, consumerName = "") {
+    const normConsumer = clean(consumerName).toUpperCase();
+    for (let i = accountIndex - 1; i >= Math.max(0, accountIndex - 10); i -= 1) {
       const line = lines[i];
       if (!line || skipNoise(line) || /^Prepared for:?$/i.test(line)) continue;
-      if (/Date Reported:/i.test(line) || /^(PO BOX|P\.?O\.?\s*BOX|\d)/i.test(line)) continue;
-      if (/^(Account Number|Loan\/Account Type|Date Opened|Payment History|Year |Narrative|Credit Accounts)/i.test(line)) continue;
-      return line.replace(/\s+-\s+Closed$/i, "").trim();
+      if (normConsumer && clean(line).toUpperCase() === normConsumer) continue;
+      if (/Date Reported:/i.test(line) || /^(PO BOX|P\.?O\.?\s*BOX|\d|\(\d{3}\)|\d{3}-\d{4})/i.test(line)) continue;
+      if (/^(Account Number|Loan\/Account Type|Date Opened|Payment History|Year |Narrative|Credit Accounts|This includes|installment loans|make sure accounts)/i.test(line)) continue;
+      if (/^[0-9 ()-]+$/.test(line)) continue;
+      const headingClosed = /\s+-\s+Closed$/i.test(line);
+      return { creditor: line.replace(/\s+-\s+(Closed|Open)$/i, "").trim(), headingClosed };
     }
-    return "";
+    return { creditor: "", headingClosed: false };
   }
   function fieldAfter(block, label) {
     const pattern = new RegExp(`${label}\\s*:\\s*([^|\\n]*?)(?=\\s{2,}[A-Z][A-Za-z /#]+\\s*:|\\s+[A-Z][A-Za-z /#]+\\s*:|$)`, "i");
     const match = pattern.exec(block);
     return match ? clean(match[1]) : "";
   }
-  function tradelineFromEquifaxBlock(block, layoutPages, reportDate) {
+  function tradelineFromEquifaxBlock(block, layoutPages, reportDate, blockIdx = 0) {
     const text = block.lines.join("\n");
     if (!/Account Number:/i.test(text)) return null;
     const accountNumber = (/Account Number:\s*([^\s|]+)/i.exec(text) || [])[1] || "";
@@ -30041,9 +30415,26 @@ Chester, PA 19016`,
     const originalCreditor = blankToEmpty((text.match(/Original Creditor:\s*([^\n|]+)/i) || [])[1] || typeStatus?.[3] || "");
     if (!status && /debt buyer|collection/i.test(typeStatus?.[1] || "")) status = "Collection";
     const reportedLine = block.lines.find((line) => /Date Reported:/i.test(line)) || "";
-    const history = parseEquifaxHistory(block.lines, layoutPages);
-    const narrative = block.lines.filter((line) => /^\d{3}\s+[A-Za-z]/.test(line) && !/Days Past Due|Charge Off|Collection Account\s*$/i.test(line) || /^\d{3}\s+(Charged Off|Collection Account|Account |Consumer |Credit Card|Amount )/i.test(line)).map((line) => line.replace(/^\d{3}\s+/, "")).filter((line) => !/Days Past Due|Too New to Rate|No Data Available|Voluntary Surrender/i.test(line)).join("; ");
+    const dateReported = takeDate(reportedLine.match(/Date Reported:\s*([0-9/]+)/i)?.[1]);
+    const dateOpened = takeDate(fieldAfter(text, "Date Opened") || text.match(/Date Opened:\s*([0-9/]+)/i)?.[1]);
+    const dateClosed = takeDate(fieldAfter(text, "Date Closed"));
+    const activityDesignator = blankToEmpty(fieldAfter(text, "Activity Designator"));
+    const responsibility = blankToEmpty(fieldAfter(text, "Owner"));
+    const narrative = block.lines.filter((line) => /^\d{3}\s+[A-Za-z]/.test(line) && !/Days Past Due|Charge Off|Collection Account\s*$/i.test(line) || /^\d{3}\s+(Charged Off|Collection Account|Account |Consumer |Credit Card|Amount |Student Loan|Payment Managed)/i.test(line)).map((line) => line.replace(/^\d{3}\s+/, "")).filter((line) => !/Days Past Due|Too New to Rate|No Data Available|Voluntary Surrender/i.test(line)).join("; ");
+    const isCollection = /debt buyer|\bcollection\b/i.test(`${typeStatus?.[1] || ""} ${status}`) || /(^|; )Collection Account(;|$)/i.test(narrative);
+    const isChargeOff = CHARGE_OFF_RE.test(`${status} ${narrative}`);
+    const isClosed = Boolean(block.headingClosed) || Boolean(dateClosed) || /closed|transfer|sold|paid/i.test(activityDesignator) || /\bclosed\b|\baccount transferred or sold\b/i.test(`${status} ${narrative}`);
+    const history = parseEquifaxHistory(block.lines, layoutPages, blockIdx, {
+      dateReported,
+      dateOpened,
+      dateClosed,
+      status,
+      isCollection,
+      isChargeOff,
+      pastDue: moneyOrNull(fieldAfter(text, "Amount Past Due"))
+    });
     const chargeOffAmount = moneyOrNull(fieldAfter(text, "Charge Off Amount"));
+    const majorDelinqDate = takeDate(fieldAfter(text, "Date Major Delinquency 1st Reported"));
     return makeTradeline({
       bureau: "equifax",
       reportDate,
@@ -30051,13 +30442,13 @@ Chester, PA 19016`,
       accountNumber,
       accountType: blankToEmpty(typeStatus?.[1] || fieldAfter(text, "Loan/Account Type")),
       status: status || (/collection/i.test(narrative) ? "Collection" : ""),
-      dateOpened: takeDate(fieldAfter(text, "Date Opened") || text.match(/Date Opened:\s*([0-9/]+)/i)?.[1]),
-      dateClosed: takeDate(fieldAfter(text, "Date Closed")),
-      dateReported: takeDate(reportedLine.match(/Date Reported:\s*([0-9/]+)/i)?.[1]),
+      dateOpened,
+      dateClosed,
+      dateReported,
       dateOfLastPayment: takeDate(fieldAfter(text, "Date of Last Payment")),
       dateOfLastActivity: takeDate(fieldAfter(text, "Date of Last Activity")),
       dofd: takeDate(fieldAfter(text, "Date of 1st Delinquency") || fieldAfter(text, "Date of First Delinquency")),
-      chargeOffDate: takeDate(fieldAfter(text, "Date Major Delinquency 1st Reported")) && /charge/i.test(`${status} ${narrative}`) ? takeDate(fieldAfter(text, "Date Major Delinquency 1st Reported")) : null,
+      chargeOffDate: majorDelinqDate && isChargeOff ? majorDelinqDate : null,
       balance: takeMoney(reportedLine.match(/Balance:\s*([^\n]+)/i)?.[1] || "") ?? takeMoney((text.match(/Balance:\s*(\$[0-9,]+)/i) || [])[1] || ""),
       pastDue: moneyOrNull(fieldAfter(text, "Amount Past Due")),
       highBalance: takeMoney((/High Credit:\s*([^\n|]+)/i.exec(text) || [])[1] || ""),
@@ -30065,65 +30456,115 @@ Chester, PA 19016`,
       monthlyPayment: moneyOrNull(fieldAfter(text, "Scheduled Payment Amount")),
       chargeOffAmount,
       paymentHistory: history,
-      remarks: narrative,
+      remarks: [activityDesignator, narrative].filter(Boolean).join("; "),
       originalCreditor,
-      isCollection: /debt buyer|collection/i.test(`${typeStatus?.[1] || ""} ${status}`) || /(^|; )Collection Account(;|$)/i.test(narrative),
-      isChargeOff: /charge/i.test(`${status} ${narrative}`)
+      isCollection,
+      isChargeOff,
+      isClosed,
+      responsibility
     });
   }
-  function parseEquifaxHistory(blockLines, layoutPages) {
-    const fromLayout = historyFromLayout(blockLines, layoutPages);
-    if (fromLayout.length) return fromLayout;
-    return historyFromPaddedText(blockLines);
-  }
-  function historyFromLayout(blockLines, layoutPages) {
-    if (!layoutPages?.length) return [];
-    const marker = blockLines.find((line) => /Account Number:/i.test(line));
-    if (!marker) return [];
-    const flat = layoutPages.flatMap((page) => page.rows || []);
-    const hit = flat.findIndex((row) => row.text.includes(marker.slice(0, 24)));
-    if (hit < 0) return [];
-    const window2 = flat.slice(hit, hit + 50);
-    const header = window2.find((row) => /^Year\b/.test(row.text) && /Jan/.test(row.text) && /Dec/.test(row.text));
-    if (!header) return [];
-    {
-      const monthXs = MONTHS2.map((month) => {
-        const part = header.parts.find((item) => item.str === month);
-        return part ? part.x : null;
-      });
-      if (monthXs.some((x) => x == null)) return [];
-      const history = [];
-      for (const row of window2) {
-        if (/Paid on Time|Month History|Narrative Code/i.test(row.text)) break;
-        const yearPart = row.parts.find((item) => /^(19|20)\d{2}$/.test(item.str));
-        if (!yearPart) continue;
-        for (const part of row.parts) {
-          if (part === yearPart) continue;
-          const code = normalizeHistoryCode(part.str, "equifax");
-          if (!code || code === yearPart.str) continue;
-          if (!/^(OK|ND|CO|VS|PP|RF|\d{2,3})$/.test(code)) continue;
-          let best = 0;
-          let bestGap = Infinity;
-          monthXs.forEach((x, index) => {
-            const gap = Math.abs(part.x - x);
-            if (gap < bestGap) {
-              bestGap = gap;
-              best = index;
+  function parseEquifaxHistory(blockLines, layoutPages, blockIdx = 0, meta = {}) {
+    const fromLayout = historyFromLayout(blockLines, layoutPages, blockIdx);
+    const base = fromLayout.length ? fromLayout : historyFromPaddedText(blockLines);
+    const byYm = new Map(base.map((row) => [row.ym, row.code]));
+    const month24Start = blockLines.findIndex((line) => /^24 Month History$/i.test(line));
+    if (month24Start >= 0 && !meta.isCollection && !meta.isChargeOff) {
+      const flat = layoutPages?.length ? layoutPages.flatMap((p) => p.rows || []) : [];
+      const marker = blockLines.find((line) => /Account Number:/i.test(line)) || "";
+      const acctMatch = /Account Number:\s*(\*\d+)/i.exec(marker);
+      let pastDueX = null;
+      if (flat.length && acctMatch) {
+        const hits = [];
+        flat.forEach((r, idx) => {
+          if (r.text.includes(acctMatch[0])) hits.push(idx);
+        });
+        const hit = hits[Math.min(blockIdx, hits.length - 1)] ?? hits[0] ?? -1;
+        if (hit >= 0) {
+          const win = flat.slice(hit, hit + 60);
+          const hIdx = win.findIndex((r) => /Past Due/i.test(r.text) && /High Credit/i.test(r.text));
+          if (hIdx >= 0) {
+            const pdPart = win[hIdx].parts.find((p) => /Past Due/i.test(p.str));
+            if (pdPart) pastDueX = pdPart.x;
+            for (const row of win.slice(hIdx + 1)) {
+              if (/^Narrative Code|^Account Number:/i.test(row.text)) break;
+              const m = /^(\d{2})\/(\d{2})\b/.exec(row.text);
+              if (!m) continue;
+              const ym = `20${m[2]}-${m[1]}`;
+              if (byYm.has(ym)) continue;
+              const hasPastDue = pastDueX != null && row.parts.some((p) => /^\$[1-9]/.test(p.str) && Math.abs(p.x - pastDueX) < 35);
+              if (!hasPastDue) byYm.set(ym, "OK");
             }
-          });
-          if (bestGap <= 22) {
-            history.push({ ym: `${yearPart.str}-${String(best + 1).padStart(2, "0")}`, code });
           }
         }
       }
-      if (history.length) return history;
     }
-    return [];
+    if (meta.dateReported && /pays as agreed/i.test(meta.status || "") && !meta.isCollection && !meta.isChargeOff && !(meta.pastDue > 0)) {
+      const repYm = String(meta.dateReported).slice(0, 7);
+      if (/^\d{4}-\d{2}$/.test(repYm) && !byYm.has(repYm) && byYm.size > 0) {
+        byYm.set(repYm, "OK");
+      }
+    }
+    return [...byYm.entries()].map(([ym, code]) => ({ ym, code })).sort((a, b) => a.ym.localeCompare(b.ym));
+  }
+  function historyFromLayout(blockLines, layoutPages, blockIdx = 0) {
+    if (!layoutPages?.length) return [];
+    const marker = blockLines.find((line) => /Account Number:/i.test(line));
+    if (!marker) return [];
+    const acctToken = (/Account Number:\s*\*\d+/i.exec(marker) || [marker.slice(0, 24)])[0];
+    const flat = layoutPages.flatMap((page) => page.rows || []);
+    const hits = [];
+    for (let i = 0; i < flat.length; i += 1) {
+      if (flat[i].text.includes(acctToken)) hits.push(i);
+    }
+    if (!hits.length) return [];
+    const openedVal = (blockLines.join("\n").match(/Date Opened:\s*(\d{2}\/\d{2}\/\d{4})/i) || [])[1];
+    let hit = hits[0];
+    if (hits.length > 1 && openedVal) {
+      const exact = hits.find((idx) => flat.slice(idx, idx + 8).some((r) => r.text.includes(openedVal)));
+      if (exact != null) hit = exact;
+    }
+    const window2 = flat.slice(hit, hit + 50);
+    const headerIndex = window2.findIndex((row) => /^Year\b/.test(row.text) && /Jan/.test(row.text) && /Dec/.test(row.text));
+    if (headerIndex < 0) return [];
+    const header = window2[headerIndex];
+    const monthXs = MONTHS2.map((month) => {
+      const part = header.parts.find((item) => item.str.trim() === month);
+      return part ? part.x : null;
+    });
+    if (monthXs.some((x) => x == null)) return [];
+    const history = [];
+    for (const row of window2.slice(headerIndex + 1)) {
+      if (/Paid on Time|Month History|Narrative Code|^Account Number:/i.test(row.text)) break;
+      const yearPart = row.parts.find((item) => /^(19|20)\d{2}$/.test(item.str.trim()));
+      if (!yearPart) continue;
+      const yr = yearPart.str.trim();
+      for (const part of row.parts) {
+        if (part === yearPart) continue;
+        const code = normalizeHistoryCode(part.str, "equifax");
+        if (!code || code === yr) continue;
+        if (!/^(OK|ND|CO|VS|PP|RF|\d{2,3})$/.test(code)) continue;
+        let best = 0;
+        let bestGap = Infinity;
+        monthXs.forEach((x, index) => {
+          const gap = Math.abs(part.x - x);
+          if (gap < bestGap) {
+            bestGap = gap;
+            best = index;
+          }
+        });
+        if (bestGap <= 25) {
+          history.push({ ym: `${yr}-${String(best + 1).padStart(2, "0")}`, code });
+        }
+      }
+    }
+    return history;
   }
   function historyFromPaddedText(blockLines) {
     const headerIndex = blockLines.findIndex((line) => /^Year\b/.test(line) && /Jan/.test(line) && /Dec/.test(line));
     if (headerIndex < 0) return [];
     const header = blockLines[headerIndex];
+    if (!/Year\s{2,}Jan|Jan\s{2,}Feb/.test(header)) return [];
     const monthAt = MONTHS2.map((month) => header.indexOf(month));
     if (monthAt.some((index) => index < 0)) return [];
     const history = [];
@@ -30133,11 +30574,13 @@ Chester, PA 19016`,
       const year = /^(19|20)\d{2}/.exec(line)?.[0];
       if (!year) continue;
       for (let m = 0; m < 12; m += 1) {
-        const start = monthAt[m];
-        const end = m < 11 ? monthAt[m + 1] : line.length;
+        const start = Math.max(0, monthAt[m] - 1);
+        const end = m < 11 ? Math.max(start, monthAt[m + 1] - 1) : line.length;
         const token = line.slice(start, end).trim().split(/\s+/)[0];
         const code = normalizeHistoryCode(token, "equifax");
-        if (code && code !== year) history.push({ ym: `${year}-${String(m + 1).padStart(2, "0")}`, code });
+        if (code && code !== year && /^(OK|ND|CO|VS|PP|RF|\d{2,3})$/.test(code)) {
+          history.push({ ym: `${year}-${String(m + 1).padStart(2, "0")}`, code });
+        }
       }
     }
     return history;
@@ -30146,16 +30589,38 @@ Chester, PA 19016`,
     const start = lines.findIndex((line) => /^Company Information\s+Inquiry Type/i.test(line) || /^Inquiries$/i.test(line));
     if (start < 0) return [];
     const inquiries = [];
+    let lastName = "";
+    let lastKind = "soft";
     for (let i = start; i < lines.length; i += 1) {
-      const match = /^(.+?)\s+(Hard|Soft)\s+(\d{1,2}\/\d{1,2}\/\d{2,4})$/i.exec(lines[i]);
-      if (!match) continue;
-      inquiries.push(makeInquiry({
-        bureau: "equifax",
-        reportDate,
-        name: match[1],
-        date: iso(match[3]),
-        kind: match[2].toLowerCase()
-      }));
+      const line = lines[i];
+      const match = /^(.+?)\s+(Hard|Soft)\s+(\d{1,2}\/\d{1,2}\/\d{2,4}(?:[,\s]+\d{1,2}\/\d{1,2}\/\d{2,4})*,?)$/i.exec(line);
+      if (match) {
+        lastName = clean(match[1]);
+        lastKind = match[2].toLowerCase();
+        const dates = match[3].match(/\d{1,2}\/\d{1,2}\/\d{2,4}/g) || [];
+        for (const d of dates) {
+          inquiries.push(makeInquiry({
+            bureau: "equifax",
+            reportDate,
+            name: lastName,
+            date: iso(d),
+            kind: lastKind
+          }));
+        }
+        continue;
+      }
+      if (lastName && /\d{1,2}\/\d{1,2}\/\d{4}/.test(line) && !/^Phone:/i.test(line) && !/Report Date|Date:/i.test(line)) {
+        const dates = line.match(/\d{1,2}\/\d{1,2}\/\d{4}/g) || [];
+        for (const d of dates) {
+          inquiries.push(makeInquiry({
+            bureau: "equifax",
+            reportDate,
+            name: lastName,
+            date: iso(d),
+            kind: lastKind
+          }));
+        }
+      }
     }
     return inquiries;
   }
@@ -30163,9 +30628,18 @@ Chester, PA 19016`,
     const records = [];
     const filed = /Bankruptcy Filed:\s*([0-9/]+)/i.exec(text);
     if (filed) {
+      const chapterMatch = /Chapter\s+(7|11|13)/i.exec(text);
+      const caseNum = (/Case or ID Number:\s*([A-Z0-9-]+)/i.exec(text) || [])[1] || "";
+      const court = clean((/Bankruptcy Courthouse:\s*([^\n]+)/i.exec(text) || [])[1] || "");
+      const discharged = (/Current Disposition Date:\s*([0-9/]+)/i.exec(text) || [])[1] || "";
       records.push({
+        bureau: "equifax",
         type: "bankruptcy",
+        chapter: chapterMatch ? Number(chapterMatch[1]) : null,
         filed: iso(filed[1]),
+        discharged: discharged ? iso(discharged) : null,
+        caseNumber: caseNum,
+        court,
         status: /Discharged/i.test(text) ? "discharged" : ""
       });
     }
@@ -30183,7 +30657,7 @@ Chester, PA 19016`,
     const lines = source.split("\n").map((line) => line.trim());
     const reportDate = detectTuDate(source, lines);
     const consumerName = detectTuName(lines);
-    const personal = extractTuPersonal(lines, consumerName);
+    const personal = extractTuPersonal(lines, consumerName, source);
     const tradelines = extractTuAccounts(lines, reportDate);
     const inquiries = extractTuInquiries(lines, reportDate);
     const publicRecords = extractTuPublicRecords(source);
@@ -30201,7 +30675,7 @@ Chester, PA 19016`,
     };
   }
   function normalizeTuText(text) {
-    return text.replace(/Charge-of\s*f/gi, "Charge-off").replace(/Collectio\s*n/gi, "Collection").replace(/Installmen\s*t/gi, "Installment").replace(/Maximum Delinquenc\s*y/gi, "Maximum Delinquency").replace(/informatio\s*n/gi, "information").replace(/Transferre\s*d/gi, "Transferred");
+    return text.replace(/Charge-of\s*f/gi, "Charge-off").replace(/Collectio\s*n/gi, "Collection").replace(/Installmen\s*t/gi, "Installment").replace(/Maximum Delinquenc\s*y/gi, "Maximum Delinquency").replace(/informatio\s*n/gi, "information").replace(/Transferre\s*d/gi, "Transferred").replace(/COMENITYCA\s+PITALBANK\/\s*GASBUDDY/gi, "COMENITYCAPITALBANK/GASBUDDY").replace(/COMMUNITIE\s+S\b/gi, "COMMUNITIES");
   }
   function detectTuDate(text, lines) {
     const created = /Date Created:\s*(\d{1,2}\/\d{1,2}\/\d{2,4})/i.exec(text);
@@ -30213,36 +30687,74 @@ Chester, PA 19016`,
   function detectTuName(lines) {
     const idx = lines.findIndex((line) => /^Personal Credit Report for:?$/i.test(line));
     if (idx >= 0) return clean(lines[idx + 1]);
-    const nameIdx = lines.findIndex((line) => /^Name$/i.test(line));
-    if (nameIdx >= 0) return clean(lines[nameIdx + 1]);
+    const nameIdx = lines.findIndex((line) => /^Name\b/i.test(line));
+    if (nameIdx >= 0) {
+      const same = clean(lines[nameIdx].replace(/^Name\s*/i, ""));
+      return same || clean(lines[nameIdx + 1]);
+    }
     return "";
   }
-  function extractTuPersonal(lines, consumerName) {
+  function extractTuPersonal(lines, consumerName, source = "") {
     const names = consumerName ? [consumerName] : [];
     const addresses = [];
-    for (let i = 0; i < lines.length; i += 1) {
-      if (/^(Current Address|Other Address)$/i.test(lines[i]) && lines[i + 1]) addresses.push(clean(lines[i + 1]));
-      if (/^Name$/i.test(lines[i]) && lines[i + 1] && !/Account/i.test(lines[i + 1])) names.push(clean(lines[i + 1]));
+    const employers = [];
+    const end = lines.findIndex((line) => /^(Public Records|Accounts)$/i.test(line));
+    const slice = lines.slice(0, end > 0 ? end : Math.min(lines.length, 140));
+    const sliceText = slice.join("\n");
+    const dob = iso((sliceText.match(/Date of Birth\s+(\d{1,2}\/\d{1,2}\/\d{4})/i) || [])[1] || "");
+    const ssn = ((sliceText.match(/SSN\s+([X*\d-]{7,11})/i) || [])[1] || "").trim();
+    for (let i = 0; i < slice.length; i += 1) {
+      const line = slice[i];
+      const addrSame = /^(?:Current Address|Other Address)\s+(.+)$/i.exec(line);
+      if (addrSame && /\d/.test(addrSame[1])) {
+        addresses.push(clean(addrSame[1]));
+        continue;
+      }
+      if (/^(Current Address|Other Address)$/i.test(line) && slice[i + 1]) {
+        addresses.push(clean(slice[i + 1]));
+        continue;
+      }
+      const nameSame = /^Name\s+([A-Z][A-Z .'-]{3,})$/i.exec(line);
+      if (nameSame && !/Account|Requested/i.test(nameSame[1])) {
+        names.push(clean(nameSame[1]));
+        continue;
+      }
+      if (/^Name$/i.test(line) && slice[i + 1] && !/Account|Requested/i.test(slice[i + 1])) {
+        names.push(clean(slice[i + 1]));
+        continue;
+      }
+      if (/^Employer\b/i.test(line)) {
+        const same = clean(line.replace(/^Employer\s*/i, ""));
+        const cand = same && !/Position|Date Verified/i.test(same) ? same : clean(slice[i + 1] || "");
+        if (cand && !/^(None|Position|Date Verified|Occupation)$/i.test(cand) && cand.length > 2) employers.push(cand);
+      }
     }
-    return { names: [...new Set(names.filter(Boolean))], addresses: [...new Set(addresses)] };
+    return {
+      names: [...new Set(names.filter(Boolean))],
+      addresses: [...new Set(addresses)],
+      employers: [...new Set(employers)],
+      dob: dob || null,
+      ssn: ssn || null
+    };
   }
   function extractTuAccounts(lines, reportDate) {
     const starts = [];
     for (let i = 0; i < lines.length; i += 1) {
       if (/^Account Name\s+Account Number$/i.test(lines[i])) starts.push(i);
     }
+    const endInq = lines.findIndex((line) => /^Inquiries$/i.test(line));
     const accounts = [];
     for (let s = 0; s < starts.length; s += 1) {
       const from = starts[s] + 1;
-      const to = s + 1 < starts.length ? starts[s + 1] : lines.length;
-      const block = lines.slice(from, to).filter((line) => line && !/^\d+\s*\/\s*\d+$/.test(line));
+      const nextStart = s + 1 < starts.length ? starts[s + 1] : endInq > from ? endInq : lines.length;
+      const block = lines.slice(from, nextStart).filter((line) => line && !/^\d+\s*\/\s*\d+$/.test(line));
       const tradeline = tradelineFromTuBlock(block, reportDate);
       if (tradeline) accounts.push(tradeline);
     }
     return accounts;
   }
   function valueAfter(block, label) {
-    const index = block.findIndex((line2) => new RegExp(`^${label}$`, "i").test(line2) || new RegExp(`^${label}\\b`, "i").test(line2) && line2.length < 90);
+    const index = block.findIndex((line2) => new RegExp(`^${label}$`, "i").test(line2) || new RegExp(`^${label}\\b`, "i").test(line2) && line2.length < 110);
     if (index < 0) return "";
     const line = block[index];
     if (line.length > label.length + 2 && !/^Account Name/i.test(line)) {
@@ -30251,9 +30763,47 @@ Chester, PA 19016`,
     }
     return block[index + 1] || "";
   }
+  function parseMmYyyy(value) {
+    const m = /^(\d{1,2})\/(\d{4})$/.exec(String(value || "").trim());
+    if (!m) return null;
+    const month = Number(m[1]);
+    const year = Number(m[2]);
+    if (month < 1 || month > 12 || year < 1990 || year > 2100) return null;
+    return `${year}-${String(month).padStart(2, "0")}-01`;
+  }
+  function cleanTuStatus(raw) {
+    let s = clean(String(raw || "").replace(/[<>]/g, ""));
+    s = s.replace(/^(?:\$[\d,]+(?:\.\d{2})?\s+|\d{1,2}\/\d{1,2}\/\d{2,4}\s+)+/g, "");
+    s = s.replace(/\s+\$[\d,]+\s+per month.*$/i, "");
+    s = s.replace(/\s+Paid Monthly.*$/i, "");
+    s = s.replace(/\s+\d{1,2}\/\d{4}\b.*$/i, "");
+    s = s.replace(/\s+\d{1,2}\/\d{1,2}\/\d{2,4}.*$/i, "");
+    s = s.replace(/\s+Account information disputed.*$/i, "");
+    return blankToEmpty(s);
+  }
+  function latestHistoricalAmount(text, phrase) {
+    const chainPattern = /\$[\d,]+(?:\.\d{2})?\s+from\s+\d{2}\/\d{4}\s+to\s+\d{2}\/\d{4}(?:\s*;\s*\$[\d,]+(?:\.\d{2})?\s+from\s+\d{2}\/\d{4}\s+to\s+\d{2}\/\d{4})*/i;
+    if (/Credit limit/i.test(phrase)) {
+      const m2 = new RegExp(`${phrase}\\s+(${chainPattern.source})`, "i").exec(String(text || ""));
+      if (m2) {
+        const entries = [...m2[1].matchAll(/(\$[\d,]+(?:\.\d{2})?)\s+from\s+\d{2}\/\d{4}/gi)].map((hit) => takeMoney(hit[1])).filter((v) => v != null);
+        if (entries.length) return entries[entries.length - 1];
+      }
+      const fallback = new RegExp(`${phrase}\\s+(\\$[\\d,]+(?:\\.\\d{2})?)`, "i").exec(String(text || ""));
+      return fallback ? takeMoney(fallback[1]) : null;
+    }
+    const creditClause = new RegExp(`Credit limit of\\s+${chainPattern.source}`, "gi");
+    const cleaned = String(text || "").replace(creditClause, " ");
+    const re = new RegExp(`${phrase}\\s+([\\s\\S]{0,360}?)(?=\\b(?:Credit limit of|High balance of|Maximum Delinquency|Remarks|Payment History|Account Name)\\b|$)`, "i");
+    const m = re.exec(cleaned);
+    if (!m) return null;
+    const histEntries = [...m[1].matchAll(/(\$[\d,]+(?:\.\d{2})?)\s+from\s+\d{2}\/\d{4}/gi)].map((hit) => takeMoney(hit[1])).filter((v) => v != null);
+    if (histEntries.length) return histEntries[histEntries.length - 1];
+    return takeMoney(m[1]);
+  }
   function tradelineFromTuBlock(block, reportDate) {
     if (!block.length) return null;
-    const nameLine = block.find((line) => !/^(Address|Date Opened|Loan Type|Account Name)/i.test(line)) || block[0];
+    const nameLine = block.find((line) => !/^(Address|Date Opened|Loan Type|Account Name|\d+\s*\/\s*\d+|Your TransUnion)/i.test(line)) || block[0];
     const parsedName = splitNameAndAccount(nameLine);
     if (!parsedName.creditor) return null;
     const text = block.join("\n");
@@ -30263,47 +30813,90 @@ Chester, PA 19016`,
     const statusLine = findStatusLine(block);
     const closedLine = findClosedLine(block);
     const collectionLine = block.find((line) => /Original Creditor/i.test(line) && /Past Due|High Balance/i.test(line));
-    const collectionValues = collectionLine ? valueAfter(block, collectionLine) : "";
+    const collectionValues = collectionLine ? valueAfter(block, collectionLine.replace(/[.*+?^$()|[\]\\]/g, "\\$&")) : "";
     const originalCreditor = collectionValues ? clean(collectionValues.replace(/^\$[\d,.]+\s*/, "").replace(/\s+\$[\d,.]+\s*$/, "")) : "";
-    const removal = (text.match(/Estimated month and year this item will be removed[\s\S]{0,80}?(\d{1,2}\/\d{4})/i) || [])[1] || (closedLine.match(/(\d{1,2}\/\d{4})/) || [])[1] || null;
+    let removalIso = null;
+    const remIdx = block.findIndex((line) => /Estimated month and year this item will be removed/i.test(line));
+    if (remIdx >= 0) {
+      const remWindow = `${block[remIdx]} ${block[remIdx + 1] || ""}`;
+      const remMatch = /(?:^|\s)(\d{2}\/\d{4})(?=\s|$)/.exec(remWindow);
+      if (remMatch) removalIso = parseMmYyyy(remMatch[1]);
+    }
     const history = parseTuHistory(block);
-    const remarks = block.slice(block.findIndex((line) => /^Remarks$/i.test(line)) + 1).filter((line) => !/^Payment History$/i.test(line) && !new RegExp(`^${MONTH}`).test(line)).slice(0, 3).join(" ");
+    const remarksIdx = block.findIndex((line) => /^Remarks$/i.test(line));
+    const remarks = remarksIdx >= 0 ? block.slice(remarksIdx + 1).filter((line) => !/^Payment History$/i.test(line) && !new RegExp(`^${MONTH}`).test(line) && !/^(?:[X<>\d]{1,3}|OK|CO|ND|N\/R)(?:\s+(?:[X<>\d]{1,3}|OK|CO|ND|N\/R))*$/i.test(line)).slice(0, 2).join(" ") : "";
     const balance = takeMoney(loanLine) ?? takeMoney(text.match(/Balance\s+Date Updated\n([^\n]+)/i)?.[1] || "");
-    const pastDue = collectionValues ? takeMoney(collectionValues.split(/\s+/).slice(-1)[0] === collectionValues ? collectionValues : collectionValues) : takeMoney((text.match(/Past Due\s*\n?\s*(\$[\d,]+)/i) || [])[1] || "");
-    const highBalance = takeMoney((text.match(/High Balance(?: \(Hist\.\))?\s*\n?\s*(\$[\d,]+)/i) || [])[1] || "") || takeMoney((text.match(/High balance of (\$[\d,]+)/i) || [])[1] || "");
-    const creditLimit = takeMoney((text.match(/Credit Limit(?: \(Hist\.\))?\s*\n?\s*(\$[\d,]+)/i) || [])[1] || "") || takeMoney((text.match(/Credit limit of (\$[\d,]+)/i) || [])[1] || "");
-    const status = blankToEmpty(statusLine.replace(/[<>]/g, ""));
+    const pastDue = collectionValues ? takeMoney(collectionValues) : takeMoney((text.match(/Past Due\s*\n\s*(\$[\d,]+)/i) || [])[1] || "");
+    let highBalance = latestHistoricalAmount(text, "High balance of");
+    if (highBalance == null) {
+      const hbIdx = block.findIndex((line) => /\bHigh Balance\b/i.test(line) && !/\(Hist\.\)/i.test(line));
+      if (hbIdx >= 0 && block[hbIdx + 1]) {
+        const hdr = block[hbIdx];
+        const val = block[hbIdx + 1];
+        if (/^Payment Received\s+Last Payment Made\s+High Balance/i.test(hdr)) {
+          const afterDate = val.replace(/^.*?\d{1,2}\/\d{1,2}\/\d{2,4}\s*/, "");
+          if (afterDate !== val) highBalance = takeMoney(afterDate);
+        } else if (/^High Balance\b/i.test(hdr)) {
+          highBalance = takeMoney(val);
+        }
+      }
+    }
+    let creditLimit = latestHistoricalAmount(text, "Credit limit of");
+    if (creditLimit == null) {
+      const clIdx = block.findIndex((line) => /^Credit Limit\b/i.test(line) && !/\(Hist\.\)/i.test(line));
+      if (clIdx >= 0 && block[clIdx + 1]) {
+        const m = /^(\$[\d,]+)/.exec(block[clIdx + 1].trim());
+        if (m) creditLimit = takeMoney(m[1]);
+      }
+    }
+    const status = cleanTuStatus(statusLine);
+    const respMatch = /(Individual Account|Joint Account|Authorized User|Co-?Maker|Participant on Account)/i.exec(openedLine);
+    const responsibility = respMatch ? clean(respMatch[1]) : "";
+    const accountTypeFromOpened = openedLine.replace(/^\d{1,2}\/\d{1,2}\/\d{2,4}\s+/, "").replace(/^(Individual Account|Joint Account|Authorized User|Co-?Maker|Participant on Account)\s+/i, "");
+    const accountType = clean((loanLine.match(/^[A-Za-z][A-Za-z /]+/) || [])[0] || accountTypeFromOpened);
+    const isCollection = /\bcollection\b|factoring|debt buyer/i.test(`${status} ${loanLine} ${openedLine} ${remarks}`);
+    const isChargeOff = CHARGE_OFF_RE.test(`${status} ${remarks}`);
+    const dateClosed = takeDate(closedLine);
+    const isClosed = Boolean(dateClosed) || /\bclosed\b|\bsold\b|\btransfer(?:red)?\b|\bpaid\b/i.test(`${status} ${remarks}`);
     return makeTradeline({
       bureau: "transunion",
       reportDate,
       creditor: parsedName.creditor,
       accountNumber: parsedName.accountNumber,
-      accountType: clean((loanLine.match(/^[A-Za-z][A-Za-z /]+/) || [])[0] || openedLine.replace(/^\d{1,2}\/\d{1,2}\/\d{2,4}\s+/, "")),
+      accountType,
       status,
       dateOpened: takeDate(openedLine),
-      dateClosed: takeDate(closedLine),
+      dateClosed,
       dateReported: takeDate((loanLine.match(/(\d{1,2}\/\d{1,2}\/\d{2,4})\s*$/) || [])[1] || loanLine),
       dateOfLastPayment: takeDate(payLine),
       dateOfLastActivity: null,
       dofd: takeDate((text.match(/Date of First Delinquency[:\s]+([0-9/]+)/i) || [])[1]),
-      scheduledRemoval: removal ? iso(`01/${removal}`) || iso(removal) : null,
+      scheduledRemoval: removalIso,
       balance,
       pastDue: pastDue ?? (/past due/i.test(status) ? balance : null),
       highBalance,
       creditLimit,
-      monthlyPayment: takeMoney(block[2] || ""),
+      monthlyPayment: takeMoney((text.match(/(\$[\d,]+)\s+per month/i) || [])[1] || ""),
       paymentHistory: history,
       remarks: clean(remarks),
       originalCreditor: originalCreditor && !/^\$/.test(originalCreditor) ? originalCreditor : "",
-      isCollection: /collection|factoring|debt buyer/i.test(`${status} ${loanLine} ${remarks}`),
-      isChargeOff: /charge-?off|charged off/i.test(`${status} ${remarks}`),
+      isCollection,
+      isChargeOff,
+      isClosed,
+      responsibility,
       terms: /1 Month|Paid Monthly|per month/i.test(text) ? clean((text.match(/(\$[\d,]+ per month[^\n]*|Paid Monthly|1 Month)/i) || [])[1] || "") : ""
     });
   }
   function splitNameAndAccount(line) {
     const text = clean(line);
-    const match = /^(.*\S)\s+([0-9X*][0-9X*\s]{3,})$/i.exec(text);
-    if (match) return { creditor: clean(match[1]), accountNumber: clean(match[2]).replace(/\s+/g, "") };
+    const masked = /^(.*?\S)\s+(\d[0-9A-Z*X\s-]*\*[0-9A-Z*X\s-]*)$/i.exec(text);
+    if (masked) {
+      return { creditor: clean(masked[1]), accountNumber: clean(masked[2]).replace(/\s+/g, "") };
+    }
+    const digits = /^(.*?\S)\s+(\d[0-9*X\s-]{5,})$/i.exec(text);
+    if (digits) {
+      return { creditor: clean(digits[1]), accountNumber: clean(digits[2]).replace(/\s+/g, "") };
+    }
     return { creditor: text, accountNumber: "" };
   }
   function findStatusLine(block) {
@@ -30326,7 +30919,7 @@ Chester, PA 19016`,
     const history = [];
     for (let i = 0; i < block.length; i += 1) {
       const headers = [...block[i].matchAll(new RegExp(`${MONTH}\\s+(\\d{4})`, "g"))];
-      if (headers.length < 2) continue;
+      if (headers.length < 1) continue;
       const months = headers.map((match) => ({ month: match[1], year: match[2] }));
       const codes = [];
       for (let j = i + 1; j < block.length && codes.length < months.length; j += 1) {
@@ -30348,33 +30941,108 @@ Chester, PA 19016`,
     return history;
   }
   function extractTuInquiries(lines, reportDate) {
+    const start = lines.findIndex((line) => /^Inquiries$/i.test(line));
+    if (start < 0) return [];
+    const end = lines.findIndex((line, idx) => idx > start && /^(Promotional opt-out|SUMMARY OF RIGHTS)/i.test(line));
+    const slice = lines.slice(start, end > start ? end : lines.length);
     const inquiries = [];
     let kind = "hard";
-    for (let i = 0; i < lines.length; i += 1) {
-      if (/^Regular Inquiries$/i.test(lines[i])) kind = "hard";
-      if (/^Promotional Inquiries$/i.test(lines[i]) || /^Account Review Inquiries$/i.test(lines[i])) kind = "soft";
-      const match = /^(.+?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4})$/.exec(lines[i]);
+    let lastName = "";
+    for (let i = 0; i < slice.length; i += 1) {
+      const line = slice[i];
+      if (/^Regular Inquiries$/i.test(line)) {
+        kind = "hard";
+        lastName = "";
+        continue;
+      }
+      if (/^Promotional Inquiries$/i.test(line) || /^Account Review Inquiries$/i.test(line)) {
+        kind = "soft";
+        lastName = "";
+        continue;
+      }
+      if (lastName && /^(?:\d{1,2}\/\d{1,2}\/\d{2,4}(?:[,\s]+|$))+$/.test(line)) {
+        const dates2 = line.match(/\d{1,2}\/\d{1,2}\/\d{2,4}/g) || [];
+        for (const d of dates2) {
+          inquiries.push(makeInquiry({ bureau: "transunion", reportDate, name: lastName, date: iso(d), kind }));
+        }
+        continue;
+      }
+      const match = /^(.+?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4}(?:[,\s]+\d{1,2}\/\d{1,2}\/\d{2,4})*)$/.exec(line);
       if (!match) continue;
-      if (/^(Date|Phone|File|Page)/i.test(match[1])) continue;
-      if (match[1].length < 3 || match[1].length > 40) continue;
-      if (!lines.slice(Math.max(0, i - 30), i).some((line) => /Inquir/i.test(line))) continue;
-      inquiries.push(makeInquiry({
-        bureau: "transunion",
-        reportDate,
-        name: match[1],
-        date: iso(match[2]),
-        kind
-      }));
+      if (/^(Date|Phone|File|Page|Location|Permissible|Requested|Estimated)/i.test(match[1])) continue;
+      if (match[1].length < 3 || match[1].length > 55) continue;
+      lastName = clean(match[1]);
+      const dates = match[2].match(/\d{1,2}\/\d{1,2}\/\d{2,4}/g) || [];
+      for (const d of dates) {
+        inquiries.push(makeInquiry({
+          bureau: "transunion",
+          reportDate,
+          name: lastName,
+          date: iso(d),
+          kind
+        }));
+      }
     }
     return inquiries;
   }
   function extractTuPublicRecords(text) {
-    if (!/Public Records/i.test(text)) return [];
-    if (/no public records/i.test(text)) return [];
-    return [];
+    const start = text.search(/^\s*Public Records\s*$/im);
+    if (start < 0) return [];
+    const end = text.slice(start + 14).search(/^\s*Accounts\s*$/im);
+    const section = end > 0 ? text.slice(start, start + 14 + end) : text.slice(start, start + 1500);
+    if (/no public records/i.test(section)) return [];
+    const records = [];
+    const bkMatch = /CHAPTER\s+(7|11|13)\s+BANKRUPTCY|BANKRUPTCY/i.exec(section);
+    if (bkMatch) {
+      const chapter = bkMatch[1] ? Number(bkMatch[1]) : null;
+      const filed = (section.match(/Date Filed[\s\S]{0,80}?(\d{1,2}\/\d{1,2}\/\d{4})/i) || [])[1];
+      const paid = (section.match(/Date Paid[\s\S]{0,80}?(\d{1,2}\/\d{1,2}\/\d{4})/i) || [])[1];
+      const docket = (section.match(/Docket Number[\s\S]{0,120}?\b(\d{5,12}[A-Z0-9]*)\b/i) || [])[1] || "";
+      const court = (section.match(/Court Name[\s\S]{0,120}?\n\s*([A-Z][A-Z .'-]{4,40})\s+\d{5,}/i) || [])[1] || "";
+      const removal = (section.match(/Estimated month and year this item will be removed[\s\S]{0,200}?(\d{2}\/\d{4})/i) || [])[1] || "";
+      if (filed) {
+        records.push({
+          bureau: "transunion",
+          type: "bankruptcy",
+          chapter,
+          filed: iso(filed),
+          discharged: paid ? iso(paid) : null,
+          scheduledRemoval: parseMmYyyy(removal),
+          caseNumber: clean(docket),
+          court: clean(court),
+          status: /discharged/i.test(section) ? "discharged" : ""
+        });
+      }
+    }
+    return records;
   }
 
   // src/parsers/experian.mjs
+  var EXP_LABELS = [
+    "Account name",
+    "Account number",
+    "Original creditor",
+    "Company sold",
+    "Account type",
+    "Date opened",
+    "Open/closed",
+    "Status updated",
+    "Status",
+    "Balance updated",
+    "Balance",
+    "Credit limit",
+    "Credit usage",
+    "Monthly payment",
+    "Highest balance",
+    "Original balance",
+    "Past due amount",
+    "Recent Payment",
+    "Recent payment",
+    "Terms",
+    "Responsibility",
+    "Your statement"
+  ];
+  var EXP_LABEL_RE = new RegExp(`\\b(?:${EXP_LABELS.map((l) => l.replace(/[/]/g, "\\/")).join("|")})\\b`, "i");
   function isExperianReport(text) {
     const sample = String(text ?? "");
     return /experian\.com|Experian data|usa\.experian\.com\/mfe\/credit/i.test(sample) && (/Account name/i.test(sample) || /Date generated:/i.test(sample));
@@ -30412,11 +31080,14 @@ Chester, PA 19016`,
       warnings
     };
   }
+  function fixOcrDate(str) {
+    return String(str || "").replace(/,(\d{4})/g, ", $1").replace(/\s+/g, " ").trim();
+  }
   function detectExperianDate(text) {
-    const generated = /Date generated:\s*([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})/i.exec(text);
-    if (generated) return iso(generated[1]);
-    const data = /Experian data\s+(\d{1,2}\/\d{1,2}\/\d{2,4}|[A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})/i.exec(text);
-    return data ? iso(data[1]) : null;
+    const generated = /Date generated:\s*([A-Za-z]{3,9}\s+\d{1,2},\s*\d{4})/i.exec(text);
+    if (generated) return iso(fixOcrDate(generated[1]));
+    const data = /Experian data\s+(\d{1,2}\/\d{1,2}\/\d{2,4}|[A-Za-z]{3,9}\s+\d{1,2},\s*\d{4})/i.exec(text);
+    return data ? iso(fixOcrDate(data[1])) : null;
   }
   function detectExperianName(lines, text) {
     const prepared = /Prepared For\s+([A-Z][A-Z .'-]{2,})/i.exec(text);
@@ -30428,17 +31099,47 @@ Chester, PA 19016`,
   function extractExperianPersonal(lines, consumerName) {
     const names = consumerName ? [consumerName] : [];
     const addresses = [];
-    const aka = lines.findIndex((line) => /^Also known as$/i.test(line));
-    if (aka >= 0 && lines[aka + 1] && !/Year of birth|Personal/i.test(lines[aka + 1])) names.push(clean(lines[aka + 1]));
-    for (let i = 0; i < lines.length; i += 1) {
-      if (/^Addresses$/i.test(lines[i])) {
-        for (let j = i + 1; j < Math.min(lines.length, i + 12); j += 1) {
-          if (/Employers|Personal statements|Year of birth/i.test(lines[j])) break;
-          if (/\d/.test(lines[j]) || /[A-Z]{2}\s+\d{5}/.test(lines[j])) addresses.push(clean(lines[j]));
+    const employers = [];
+    let dob = null;
+    for (let s = 0; s < lines.length; s += 1) {
+      if (!/^Personal information$/i.test(lines[s])) continue;
+      const end = lines.findIndex((line, idx) => idx > s && /^(Personal statements|Open accounts|Closed accounts)/i.test(line));
+      const slice = lines.slice(s + 1, end > s ? end : Math.min(lines.length, s + 30));
+      for (let i = 0; i < slice.length; i += 1) {
+        const line = slice[i];
+        if (/^Also known as$/i.test(line) && slice[i + 1] && !/Year of birth/i.test(slice[i + 1])) {
+          const aka = clean(slice[i + 1].split(/\d/)[0] || "");
+          if (aka.length > 3 && /^[A-Z][A-Z .'-]+$/i.test(aka)) names.push(aka);
+        }
+        if (/Year of birth/i.test(line)) {
+          const yrSame = /Year of birth\s+(\d{4})/i.exec(line);
+          const yrNext = /^(\d{4})$/.exec(slice[i + 1] || "");
+          if (yrSame) dob = yrSame[1];
+          else if (yrNext) dob = yrNext[1];
+        }
+        if (/\d+\s+[A-Z0-9 .#-]+?(?:AVE|ST|RD|BLVD|DR|LN|CT|WAY|PKWY|CIR|PL)\s+([A-Z][A-Z0-9 '&.-]{2,})$/i.test(line)) {
+          const empMatch = /(?:AVE|ST|RD|BLVD|DR|LN|CT|WAY|PKWY|CIR|PL)\s+([A-Z][A-Z0-9 '&.-]{2,})$/i.exec(line);
+          if (empMatch && !/^(APT|UNIT|STE|NORTH|SOUTH|EAST|WEST|LAS|NV|MO|TX|CA)\b/i.test(empMatch[1])) {
+            employers.push(clean(empMatch[1]));
+          }
+        }
+        const street = /\b(\d{2,6}\s+[A-Z0-9 .#-]+?(?:AVE|ST|RD|BLVD|DR|LN|CT|WAY|PKWY|CIR|PL)(?:\s+(?:APT|UNIT|STE)\s*[A-Z0-9-]+)?)\b/i.exec(line);
+        if (street) {
+          const next1 = (slice[i + 1] || "").replace(/^Year of birth\s*/i, "").trim();
+          const next2 = (slice[i + 2] || "").replace(/^Year of birth\s*/i, "").trim();
+          const combined = clean(`${next1} ${next2}`);
+          const csz = /([A-Z][A-Z ]{2,25},\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?)/.exec(combined);
+          addresses.push(clean(csz ? `${street[1]}, ${csz[1]}` : street[1]));
         }
       }
     }
-    return { names: [...new Set(names.filter(Boolean))], addresses: [...new Set(addresses)] };
+    return {
+      names: [...new Set(names.filter(Boolean))],
+      addresses: [...new Set(addresses)],
+      employers: [...new Set(employers.filter(Boolean))],
+      dob,
+      ssn: null
+    };
   }
   function extractExperianAccounts(lines, reportDate) {
     const starts = [];
@@ -30447,7 +31148,7 @@ Chester, PA 19016`,
     }
     const accounts = [];
     for (let s = 0; s < starts.length; s += 1) {
-      const from = Math.max(0, starts[s] - 4);
+      const from = starts[s];
       const to = s + 1 < starts.length ? starts[s + 1] : lines.length;
       const block = lines.slice(from, to);
       const tradeline = tradelineFromExperianBlock(block, reportDate);
@@ -30455,89 +31156,198 @@ Chester, PA 19016`,
     }
     return accounts;
   }
-  function grab(block, label) {
-    const line = block.find((item) => new RegExp(`^${label}\\b`, "i").test(item));
-    if (!line) return "";
-    return clean(line.replace(new RegExp(`^${label}\\s*`, "i"), ""));
+  function fieldVal(block, label) {
+    const escaped = label.replace(/[/]/g, "\\/");
+    const suffixGuard = /^(?:Balance|Status)$/i.test(label) ? "(?!\\s+updated\\b)" : "";
+    const re = new RegExp(`(?:^|\\s)${escaped}${suffixGuard}\\s+(.+)$`, "i");
+    for (const line of block) {
+      const m = re.exec(line);
+      if (!m) continue;
+      let rest = m[1];
+      if (/^Status$/i.test(label) && /^NO\s+STATUS\b/i.test(rest)) {
+        return "NO STATUS";
+      }
+      const otherLabels = EXP_LABELS.filter((l) => l.toLowerCase() !== label.toLowerCase());
+      const otherRe = new RegExp(`\\b(?:${otherLabels.map((l) => l.replace(/[/]/g, "\\/")).join("|")})\\b`, "i");
+      const nextLabel = otherRe.exec(rest);
+      if (nextLabel && nextLabel.index > 0) rest = rest.slice(0, nextLabel.index);
+      else if (nextLabel && nextLabel.index === 0) return "";
+      return clean(rest);
+    }
+    return "";
+  }
+  function cleanOcrMoney(str) {
+    const fixed = String(str || "").replace(/\bso\b/gi, "$0").replace(/\bS0\b/g, "$0");
+    return takeMoney(fixed);
   }
   function tradelineFromExperianBlock(block, reportDate) {
     const text = block.join("\n");
-    const nameLine = grab(block, "Account name");
-    const creditor = clean(nameLine.replace(/\s+Balance\b.*$/i, "").replace(/\s+\$[\d,]+.*$/, ""));
+    const creditor = clean(fieldVal(block, "Account name").replace(/\s+\$[\d,]+.*$/, ""));
     if (!creditor || /^Balance$/i.test(creditor)) return null;
-    const accountLine = grab(block, "Account number");
-    const accountNumber = clean(accountLine.replace(/\s+Balance updated\b.*$/i, "").split(/\s{2,}/)[0]);
-    const originalLine = grab(block, "Original creditor");
-    const originalCreditor = blankToEmpty(originalLine.replace(/^:\s*/, "").replace(/\s+(Credit limit|Original balance)\b.*$/i, ""));
-    const typeLine = grab(block, "Account type");
-    const openedLine = grab(block, "Date opened");
-    const statusLine = grab(block, "Status");
-    const openClosed = grab(block, "Open/closed");
-    const terms = grab(block, "Terms") || (/Terms/i.test(text) ? grab(block, "Open/closed").replace(/^Open|^Closed/i, "") : "");
-    const balance = takeMoney(nameLine) ?? takeMoney(block.find((line) => /\$[\d,]+/.test(line) && /CAPITAL|Balance/i.test(line)) || "");
-    const pastDue = takeMoney(grab(block, "Past due amount") || (statusLine.match(/\$[\d,]+ past due/i) || [])[0] || "");
-    const highBalance = takeMoney(grab(block, "Highest balance") || grab(block, "Original balance"));
-    const creditLimit = takeMoney(grab(block, "Credit limit"));
-    const monthlyPayment = takeMoney(grab(block, "Monthly payment"));
-    const originalAmount = takeMoney(grab(block, "Original balance"));
+    const accountNumber = clean(fieldVal(block, "Account number").replace(/\s+/g, ""));
+    const originalCreditor = blankToEmpty(fieldVal(block, "Original creditor"));
+    const accountType = blankToEmpty(fieldVal(block, "Account type"));
+    const dateOpened = takeDate(fixOcrDate(fieldVal(block, "Date opened")));
+    const openClosed = fieldVal(block, "Open/closed");
+    const statusUpdated = takeDate(fixOcrDate(fieldVal(block, "Status updated")));
+    const dateReported = takeDate(fixOcrDate(fieldVal(block, "Balance updated")));
+    const recentPayRaw = fieldVal(block, "Recent Payment") || fieldVal(block, "Recent payment");
+    const dateOfLastPayment = takeDate(fixOcrDate((recentPayRaw.match(/as of\s+(.+)$/i) || [])[1] || recentPayRaw));
+    let status = fieldVal(block, "Status");
+    const statusIdx = block.findIndex((line) => /^Status\b/i.test(line) && !/^Status updated\b/i.test(line));
+    if (statusIdx >= 0 && !/^NO STATUS$/i.test(status)) {
+      for (let k = statusIdx + 1; k <= Math.min(block.length - 1, statusIdx + 2); k += 1) {
+        const next = block[k];
+        if (/^(Status updated|Your statement|\$ Payment|Payment history|Contact info)/i.test(next)) break;
+        const leftPart = next.replace(/\s+(?:Responsibility|Your statement|Terms)\b.*$/i, "").trim();
+        if (leftPart && /^(written off|past due|of [A-Z][a-z]{2} \d{4}|\$[\d,]+)/i.test(leftPart)) {
+          status = clean(`${status} ${leftPart}`);
+        }
+      }
+    }
+    status = blankToEmpty(status.replace(/\s+(?:Responsibility|Your statement|Terms)\b.*$/i, ""));
+    const balRaw = fieldVal(block, "Balance");
+    let balance = cleanOcrMoney(balRaw);
+    if (balance == null && (!balRaw || /^[-—_~]$/.test(balRaw))) {
+      if (/closed/i.test(openClosed) && /paid/i.test(status) && !/past due|charged off|collection|no status/i.test(status)) {
+        balance = 0;
+      }
+    }
+    const pastDue = cleanOcrMoney(fieldVal(block, "Past due amount")) ?? cleanOcrMoney((status.match(/\$[\d,]+(?=\s+past due)/i) || [])[0] || "");
+    const highBalance = cleanOcrMoney(fieldVal(block, "Highest balance")) ?? cleanOcrMoney(fieldVal(block, "Original balance"));
+    const creditLimit = cleanOcrMoney(fieldVal(block, "Credit limit"));
+    const monthlyPayment = cleanOcrMoney(fieldVal(block, "Monthly payment"));
+    const originalAmount = cleanOcrMoney(fieldVal(block, "Original balance"));
+    const terms = blankToEmpty(fieldVal(block, "Terms").replace(/^B$/, ""));
+    const responsibility = blankToEmpty(fieldVal(block, "Responsibility"));
     const removal = (text.match(/on record until\s+([A-Za-z]{3,9}\s+\d{4}|\d{1,2}\/\d{4})/i) || [])[1];
-    const history = parseExperianHistory(block);
-    const commentsIdx = block.findIndex((line) => /^Comments$/i.test(line));
+    const isClosed = /closed/i.test(openClosed) || /\bclosed\b/i.test(status);
+    const dateClosed = null;
+    const isCollection = /\bcollection\b|debt buyer/i.test(`${status} ${accountType}`);
+    const isChargeOff = CHARGE_OFF_RE.test(`${status} ${text.slice(0, 600)}`);
+    const parsedHist = parseExperianHistory(block, {
+      reportDate,
+      dateOpened,
+      statusUpdated,
+      dateReported,
+      isCollection,
+      isChargeOff
+    });
+    const commentsIdx = block.findIndex((line) => /^(?:[®©\[*•o@]\s*)?Comments$/i.test(line));
     const remarks = commentsIdx >= 0 ? clean(block[commentsIdx + 1] || "") : "";
-    const status = blankToEmpty(statusLine.replace(/\s+Responsibility\b.*$/i, "").replace(/\s+Individual$/i, ""));
     return makeTradeline({
       bureau: "experian",
       reportDate,
       creditor,
-      accountNumber: accountNumber.replace(/\s+Balance updated.*$/i, ""),
-      accountType: blankToEmpty(typeLine.replace(/\s+(Monthly payment|Past due amount|Highest balance|Terms)\b.*$/i, "")),
+      accountNumber,
+      accountType,
       status: status || clean(openClosed),
-      dateOpened: takeDate(openedLine),
-      dateClosed: /closed/i.test(openClosed) ? takeDate(grab(block, "Status updated")) : null,
-      dateReported: takeDate(accountLine.match(/Balance updated\s+(.+)$/i)?.[1] || ""),
-      dateOfLastPayment: takeDate(grab(block, "Recent Payment") || grab(block, "Recent payment")),
-      dateOfLastActivity: takeDate((text.match(/Date of Last Activity[:\s]+([A-Za-z0-9, /]+)/i) || [])[1]),
-      dofd: takeDate((text.match(/first delinquency[:\s]+([A-Za-z0-9, /]+)/i) || [])[1]),
+      dateOpened,
+      dateClosed,
+      statusUpdated,
+      dateReported,
+      dateOfLastPayment,
+      dateOfLastActivity: takeDate(fixOcrDate((text.match(/Date of Last Activity[:\s]+([A-Za-z0-9, /]+)/i) || [])[1])),
+      dofd: takeDate(fixOcrDate((text.match(/first delinquency[:\s]+([A-Za-z0-9, /]+)/i) || [])[1])),
       scheduledRemoval: removal ? iso(removal) : null,
-      balance: balance ?? takeMoney(block[0] || ""),
+      balance,
       pastDue,
       highBalance,
       creditLimit,
       monthlyPayment,
       originalAmount,
-      paymentHistory: history,
+      paymentHistory: parsedHist.history,
+      historyUncertain: parsedHist.uncertain,
       remarks: remarks === "-" ? "" : remarks,
       originalCreditor: originalCreditor === "-" ? "" : originalCreditor,
-      isCollection: /collection|debt buyer/i.test(`${status} ${typeLine} ${text.slice(0, 200)}`),
-      isChargeOff: /charge[\s-]?off|charged off|written off/i.test(`${status} ${text}`),
-      terms: blankToEmpty(terms.replace(/\s+Responsibility\b.*$/i, ""))
+      isCollection,
+      isChargeOff,
+      isClosed,
+      terms,
+      responsibility
     });
   }
-  function parseExperianHistory(block) {
+  function repairExperianYears(rawRows, meta) {
+    if (!rawRows.length) return [];
+    const reportYear = meta.reportDate ? Number(String(meta.reportDate).slice(0, 4)) : 2026;
+    const maxYear = Math.max(
+      reportYear,
+      meta.dateReported ? Number(String(meta.dateReported).slice(0, 4)) : 0,
+      meta.statusUpdated ? Number(String(meta.statusUpdated).slice(0, 4)) : 0
+    );
+    const openYear = meta.dateOpened ? Number(String(meta.dateOpened).slice(0, 4)) : 1995;
+    let bestTop = null;
+    let bestScore = -1;
+    const minCandidate = Math.max(openYear, maxYear - 15);
+    for (let top = maxYear; top >= minCandidate; top -= 1) {
+      let score = 0;
+      for (let i = 0; i < rawRows.length; i += 1) {
+        const expected = top - i;
+        const obs = rawRows[i].rawYear;
+        if (obs === String(expected)) score += 3;
+        else if (obs.length === 4 && obs.slice(0, 2) === "20" && obs[3] === String(expected)[3]) score += 1.5;
+        else if (obs.length === 3 && String(expected).startsWith(obs.slice(0, 2)) && String(expected).endsWith(obs[2])) score += 1.5;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestTop = top;
+      }
+    }
+    return rawRows.map((row, i) => ({
+      ...row,
+      year: bestTop != null ? String(bestTop - i) : row.rawYear
+    }));
+  }
+  function mapExperianToken(token, meta) {
+    const t = String(token || "").trim();
+    if (!t) return null;
+    if (/^(?:✓|✔|v|V|7|¥|√)$/.test(t)) return "OK";
+    if (/^(?:CO|C0|co|c0)$/.test(t)) return "CO";
+    if (/^(?:30|60|90|120|150|180)$/.test(t)) return t;
+    if (/^(?:C|c)$/.test(t)) return "CO";
+    if (t === "\xA9" || t === "\xAE") return meta.isCollection || meta.isChargeOff ? "CO" : "ND";
+    if (/^(?:ND|no|No|NO|wo|WO|CL|cL|as|Bi|p|h|ha|R|-|—|~|\.|\|)$/.test(t)) return "ND";
+    const norm = normalizeHistoryCode(t, "experian");
+    if (/^(OK|ND|CO|VS|\d{2,3})$/.test(norm)) return norm;
+    return null;
+  }
+  function parseExperianHistory(block, meta = {}) {
     const headerIndex = block.findIndex((line) => /Jan/.test(line) && /Dec/.test(line) && /Feb/.test(line));
-    if (headerIndex < 0) return [];
-    const history = [];
+    if (headerIndex < 0) return { history: [], uncertain: false };
+    const rawRows = [];
     for (let i = headerIndex + 1; i < block.length; i += 1) {
       const line = block[i];
-      if (/Current \/ Terms met|Contact info|Comments|Account name/i.test(line)) break;
-      const yearFirst = /^(19|20)\d{2}\b/.exec(line);
-      const yearLast = /\b(19|20)\d{2}$/.exec(line);
-      const year = yearFirst?.[0] || yearLast?.[0];
-      if (!year) continue;
-      const tokens = line.replace(year, " ").trim().split(/\s+/).filter(Boolean);
-      const codes = tokens.map((token) => {
-        if (/^[✓✔vV\.]$/.test(token) || token === "\u2713") return "OK";
-        if (/^ND$/i.test(token) || token === "-" || token === "\u2014" || token === "~") return "ND";
-        return normalizeHistoryCode(token, "experian");
-      }).filter((code) => /^(OK|ND|CO|VS|\d{2,3})$/.test(code));
+      if (/Current|Curtent|Terms met|Contact info|Comments|Account name|Data Unavailable/i.test(line)) break;
+      const yearFirst = /^((?:19|20)\d{1,2})\b/.exec(line);
+      const yearLast = !yearFirst ? /\b((?:19|20)\d{2})$/.exec(line) : null;
+      const rawYear = yearFirst?.[1] || yearLast?.[1];
+      if (!rawYear) continue;
+      const rest = yearFirst ? line.slice(yearFirst[0].length) : line.slice(0, line.length - yearLast[0].length);
+      const tokens = rest.trim().split(/\s+/).filter(Boolean);
+      const mappedAll = tokens.map((tok) => mapExperianToken(tok, meta));
+      const codes = mappedAll.filter(Boolean);
       if (!codes.length) continue;
-      const startMonth = Math.max(0, 12 - codes.length);
+      const rowUncertain = tokens.length !== 12 || codes.length !== 12;
+      rawRows.push({ rawYear, codes, uncertain: rowUncertain });
+    }
+    const repaired = repairExperianYears(rawRows, meta);
+    const history = [];
+    let anyUncertain = false;
+    for (const row of repaired) {
+      const codes = row.codes.slice(0, 12);
+      if (row.uncertain) anyUncertain = true;
+      const isOpenYear = meta.dateOpened && row.year === String(meta.dateOpened).slice(0, 4);
+      const startMonth = codes.length === 12 ? 0 : isOpenYear ? Math.max(0, 12 - codes.length) : 0;
       codes.forEach((code, index) => {
-        const month = codes.length === 12 ? index : startMonth + index;
-        if (month >= 0 && month < 12) history.push({ ym: `${year}-${String(month + 1).padStart(2, "0")}`, code });
+        const month = startMonth + index;
+        if (month >= 0 && month < 12) {
+          const entry = { ym: `${row.year}-${String(month + 1).padStart(2, "0")}`, code };
+          if (row.uncertain) entry.uncertain = true;
+          history.push(entry);
+        }
       });
     }
-    return history;
+    return { history, uncertain: anyUncertain };
   }
   function extractExperianInquiries(lines, reportDate) {
     const inquiries = [];
@@ -30557,7 +31367,7 @@ Chester, PA 19016`,
         bureau: "experian",
         reportDate,
         name,
-        date: iso(inquired[1]),
+        date: iso(fixOcrDate(inquired[1])),
         kind: "hard",
         onRecordUntil: until
       }));
@@ -30567,11 +31377,21 @@ Chester, PA 19016`,
   function extractExperianPublicRecords(text) {
     const records = [];
     if (/Bankruptcy/i.test(text)) {
-      records.push({
-        type: "bankruptcy",
-        filed: iso((text.match(/Filed on\s+([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})/i) || [])[1]),
-        status: /discharged/i.test(text) ? "discharged" : ""
-      });
+      const chapterMatch = /Chapter\s+(7|11|13)/i.exec(text);
+      const filed = (text.match(/Filed on\s+([A-Za-z]{3,9}\s+\d{1,2},\s*\d{4})/i) || [])[1];
+      const ref = (text.match(/Reference number:\s*\n?\s*([A-Z0-9-]+)/i) || [])[1] || "";
+      const court = (text.match(/Court:\s*\n?\s*([^\n]+)/i) || [])[1] || "";
+      if (filed) {
+        records.push({
+          bureau: "experian",
+          type: "bankruptcy",
+          chapter: chapterMatch ? Number(chapterMatch[1]) : null,
+          filed: iso(fixOcrDate(filed)),
+          caseNumber: clean(ref),
+          court: clean(court),
+          status: /discharged/i.test(text) ? "discharged" : ""
+        });
+      }
     }
     return records;
   }
@@ -30656,10 +31476,13 @@ Chester, PA 19016`,
       publicRecords: []
     };
   }
-  function mergePersonal(left = { names: [], addresses: [] }, right = { names: [], addresses: [] }) {
+  function mergePersonal(left = { names: [], addresses: [], employers: [] }, right = { names: [], addresses: [], employers: [] }) {
     return {
       names: [.../* @__PURE__ */ new Set([...left.names || [], ...right.names || []])],
-      addresses: [.../* @__PURE__ */ new Set([...left.addresses || [], ...right.addresses || []])]
+      addresses: [.../* @__PURE__ */ new Set([...left.addresses || [], ...right.addresses || []])],
+      employers: [.../* @__PURE__ */ new Set([...left.employers || [], ...right.employers || []])],
+      dob: right.dob || left.dob || null,
+      ssn: right.ssn || left.ssn || null
     };
   }
 
@@ -30904,6 +31727,63 @@ KIND: hard
   function blobUrl(bytes, type) {
     return URL.createObjectURL(new Blob([bytes], { type }));
   }
+  var GRID_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  function formatAlignedOcrText(data) {
+    const rawText = data?.text || "";
+    const lines = data?.lines;
+    if (!Array.isArray(lines) || !lines.length) return rawText;
+    let monthXs = null;
+    const out = [];
+    for (const line of lines) {
+      const text = String(line?.text || "").replace(/\r/g, "").trim();
+      if (!text) continue;
+      const words = Array.isArray(line?.words) ? line.words.filter((w) => w && String(w.text || "").trim() && w.bbox) : [];
+      if (/\bJan\b/.test(text) && /\bFeb\b/.test(text) && /\bDec\b/.test(text)) {
+        const xs = GRID_MONTHS.map((m) => {
+          const w = words.find((item) => String(item.text).trim().toLowerCase() === m.toLowerCase());
+          return w ? (w.bbox.x0 + w.bbox.x1) / 2 : null;
+        });
+        if (xs.every((x) => x != null)) {
+          monthXs = xs;
+        }
+        out.push(text);
+        continue;
+      }
+      if (monthXs) {
+        if (/Current|Curtent|Terms met|Contact info|Comments|Account name|Data Unavailable/i.test(text)) {
+          monthXs = null;
+          out.push(text);
+          continue;
+        }
+        const yearWord = words.find((w) => /^(?:19|20)\d{1,2}$/.test(String(w.text).trim()));
+        if (yearWord) {
+          const colStep = (monthXs[11] - monthXs[0]) / 11;
+          const maxGap = Math.max(18, colStep * 0.58);
+          const cells = Array(12).fill("-");
+          for (const w of words) {
+            if (w === yearWord) continue;
+            const cx = (w.bbox.x0 + w.bbox.x1) / 2;
+            let best = -1;
+            let bestGap = Infinity;
+            for (let m = 0; m < 12; m += 1) {
+              const gap = Math.abs(cx - monthXs[m]);
+              if (gap < bestGap) {
+                bestGap = gap;
+                best = m;
+              }
+            }
+            if (best >= 0 && bestGap <= maxGap) {
+              cells[best] = String(w.text).trim();
+            }
+          }
+          out.push(`${String(yearWord.text).trim()} ${cells.join(" ")}`);
+          continue;
+        }
+      }
+      out.push(text);
+    }
+    return out.join("\n");
+  }
   async function ocrCanvas(canvas) {
     const assets = globalThis.PETE_OCR_ASSETS;
     if (!assets) throw new Error("OCR assets are not bundled.");
@@ -30927,7 +31807,7 @@ KIND: hard
     }
     const worker = await workerPromise;
     const result = await worker.recognize(canvas);
-    return result?.data?.text || "";
+    return formatAlignedOcrText(result?.data);
   }
   async function ocrPdfPages(pdfDoc, pageNumbers, onStatus) {
     const chunks = [];
@@ -30978,7 +31858,7 @@ KIND: hard
     if (experianNeedsOcr(text)) {
       state.status = "Experian printable pages need on-device OCR. Nothing is uploaded.";
       render();
-      const pages = extracted.pages.filter((page) => /Account name|Collection accounts|Open accounts|Closed accounts/i.test(page.rows.map((row) => row.text).join("\n"))).map((page) => page.pageNumber);
+      const pages = extracted.pages.filter((page) => /Personal information|Account name|Collection accounts|Open accounts|Closed accounts|Public records|Bankruptcy/i.test(page.rows.map((row) => row.text).join("\n"))).map((page) => page.pageNumber);
       const ocrText = await ocrPdfPages(extracted.doc, pages.length ? pages : extracted.pages.map((page) => page.pageNumber), (message) => {
         state.status = message;
         render();

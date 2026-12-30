@@ -248,10 +248,13 @@ export function newestCoded(history) {
 export function firstLadderJump(history) {
   const rows = sortedHistory(history);
   for (let index = 1; index < rows.length; index += 1) {
+    if (rows[index - 1].uncertain || rows[index].uncertain) continue;
     const previous = severity(rows[index - 1].code);
     const next = severity(rows[index].code);
     if (previous == null || next == null) continue;
     if (rows[index - 1].code === 'ND' || rows[index].code === 'ND') continue;
+    // Charging off or moving into collection directly is possible under Metro 2
+    if (rows[index].code === 'CO') continue;
     if (next > previous + 1 && monthGap(rows[index - 1].ym, rows[index].ym) === 1) {
       return { from: rows[index - 1], to: rows[index] };
     }
@@ -267,21 +270,25 @@ export function historyContainsMonth(history, ym) {
 
 function statusClass(status) {
   const text = String(status ?? '').toLowerCase();
-  if (/charge[\s-]?off|charged off|bad debt|profit and loss/.test(text)) return 'chargeoff';
+  if (/charge[\s-]?off|charged off|bad debt|profit and loss|written off/.test(text)) return 'chargeoff';
   if (/collection/.test(text)) return 'collection';
   if (/transfer|sold|purchased by/.test(text)) return 'transferred';
-  if (/\b(30|60|90|120|150|180)\b|past due|delinq|late/.test(text)) return 'late';
-  if (/pays as agreed|paid as agreed|never late|in good standing|satisfactory|as agreed|current/.test(text)) return 'current';
+  if (/\b(30|60|90|120|150|180)\s*(?:days?|dpd|past due|late)\b|past due|delinq/.test(text)) return 'late';
+  if (/never late|pays as agreed|paid as agreed|in good standing|satisfactory|as agreed|current/.test(text)) return 'current';
+  if (/\blate\b/.test(text)) return 'late';
   if (/paid/.test(text) || /closed/.test(text)) return 'closed';
   return 'unknown';
 }
 
 function isNegative(tradeline) {
-  const text = `${tradeline.status} ${tradeline.accountType} ${tradeline.remarks}`.toLowerCase();
-  if (/charge[\s-]?off|collect|delinq|past due|late|repossess|foreclos|profit and loss|bad debt|bankrupt/.test(text)) return true;
+  const text = `${tradeline.status} ${tradeline.accountType} ${tradeline.remarks}`
+    .toLowerCase()
+    .replace(/never\s+late/g, '')
+    .replace(/\$0(?:\.00)?\s*past\s+due|past\s+due[:\s]*\$0(?:\.00)?/g, '');
+  if (/\bcharge[\s-]?off\b|\bcharged[\s-]?off\b|\bwritten[\s-]?off\b|\bcollect(?:ion)?\b|\bdelinq|\bpast due\b|\blate\b|repossess|foreclos|profit and loss|bad debt|bankrupt/.test(text)) return true;
   if (tradeline.isChargeOff || tradeline.isCollection || tradeline.dischargedBankruptcy) return true;
   if ((tradeline.pastDue ?? 0) > 0) return true;
-  return tradeline.paymentHistory.some((row) => (severity(row.code) ?? 0) >= 1);
+  return tradeline.paymentHistory.some((row) => !row.uncertain && (severity(row.code) ?? 0) >= 1);
 }
 
 function stamp(finding) {
@@ -292,13 +299,30 @@ function labelOf(tradeline) {
   return `${tradeline.creditor || 'Unnamed account'} (${bureauName(tradeline.bureau)})`;
 }
 
+const GENERIC_CREDITOR_TOKENS = new Set([
+  'credit', 'card', 'bank', 'financial', 'services', 'service', 'account',
+  'capital', 'first', 'national', 'federal', 'loan', 'loans', 'corp', 'inc',
+  'llc', 'company', 'system', 'systems', 'group', 'usa', 'na', 'cr', 'un',
+  'union', 'trust', 'funding', 'management', 'recovery', 'solutions', 'retail',
+]);
+
+function distinctiveTokens(name) {
+  return normalizeName(name).split(/\s+/).filter((t) => t.length >= 3 && !GENERIC_CREDITOR_TOKENS.has(t));
+}
+
 function debtsLinked(left, right) {
   if (!left || !right || left.id === right.id) return false;
   const key = accountKey(left);
   if (key && key === accountKey(right)) return true;
   const original = normalizeName(left.originalCreditor);
   const creditor = normalizeName(right.creditor);
-  return Boolean(original && creditor && (original === creditor || creditor.includes(original) || original.includes(creditor)));
+  if (!original || !creditor) return false;
+  if (original === creditor) return true;
+  const origTokens = distinctiveTokens(original);
+  const credTokens = distinctiveTokens(creditor);
+  if (!origTokens.length || !credTokens.length) return false;
+  const shared = origTokens.filter((t) => credTokens.includes(t));
+  return shared.length >= 2 || (shared.length === 1 && origTokens.length === 1 && credTokens.length === 1);
 }
 
 export function linkedDebt(left, right) {
@@ -336,36 +360,25 @@ function scanTradeline(tradeline, file, reportDate, add) {
   const collection = tradeline.isCollection || kind === 'collection';
 
   if (negative && !dofd && derogatory) {
-    add({
-      id: `${id}:dofd-missing`,
-      tradelineId: id,
-      inquiryId: null,
-      severity: 'delete',
-      pressure: 5,
-      category: 'missing',
-      title: 'No date of first delinquency',
-      plain: `${name} is negative and does not show the date the seven-year clock starts from.`,
-      facts: 'Date of first delinquency is blank on a charged-off, collection, or otherwise delinquent tradeline.',
-      law: LAW_DOFD,
-      lawPlain: 'Without that date, nobody can tell whether the item is too old to report. An incomplete derogatory item is unverifiable.',
-      demand: 'Delete the tradeline unless the furnisher reports the original date of first delinquency and it matches the payment grid.',
-    });
-  } else if (negative && !dofd) {
-    add({
-      id: `${id}:dofd-missing`,
-      tradelineId: id,
-      inquiryId: null,
-      severity: 'watch',
-      pressure: 1,
-      category: 'missing',
-      title: 'No first-delinquency date on a late account',
-      plain: `${name} is late and does not print a first-delinquency date. That date is required once an account is charged off or placed for collection. It is often absent on a plain late.`,
-      facts: 'Date of first delinquency is blank. The tradeline is not a charge-off or a collection.',
-      law: LAW_DOFD,
-      lawPlain: 'Do not mail a letter that only says this date is missing. Pair it with a real contradiction, or wait until the account is a charge-off or a collection.',
-      demand: 'Do not mail this point by itself.',
-      mail: false,
-    });
+    const omitsDofdLayout = tradeline.bureau === 'transunion' || tradeline.bureau === 'experian';
+    if (!omitsDofdLayout) {
+      add({
+        id: `${id}:dofd-missing`,
+        tradelineId: id,
+        inquiryId: null,
+        severity: 'delete',
+        confidence: 'high',
+        mail: true,
+        pressure: 5,
+        category: 'missing',
+        title: 'No date of first delinquency',
+        plain: `${name} is a charge-off or collection and does not show the date the seven-year clock starts from.`,
+        facts: 'Date of first delinquency is blank on a charged-off or collection tradeline.',
+        law: LAW_DOFD,
+        lawPlain: 'Without that date, nobody can tell whether the item is too old to report.',
+        demand: 'Delete or correct the tradeline so it reports the original date of first delinquency matching the payment grid.',
+      });
+    }
   }
 
   if (dofd && chainStart) {
@@ -458,13 +471,16 @@ function scanTradeline(tradeline, file, reportDate, add) {
     });
   }
 
-  if (lastPayment && closed && lastPayment.getTime() > closed.getTime()) {
+  const closedPaydownNormal = /credit card|revolving|charge account|financial counseling|paid/i.test(`${tradeline.accountType} ${tradeline.remarks} ${tradeline.status}`);
+  if (lastPayment && closed && lastPayment.getTime() > closed.getTime() && !closedPaydownNormal) {
     add({
       id: `${id}:paid-after-close`,
       tradelineId: id,
       inquiryId: null,
-      severity: 'delete',
-      pressure: 4,
+      severity: 'watch',
+      confidence: 'verify',
+      mail: false,
+      pressure: 2,
       category: 'dates',
       title: 'Payment date is after the account closed',
       plain: `${name} shows a last payment on ${formatLong(lastPayment)}, which is after the close date of ${formatLong(closed)}.`,
@@ -511,61 +527,33 @@ function scanTradeline(tradeline, file, reportDate, add) {
 
   if (lastPayment) {
     const payMonth = monthKey(lastPayment);
-    const cell = history.find((row) => row.ym === payMonth);
+    const cell = history.find((row) => row.ym === payMonth && !row.uncertain);
     if (cell) {
       const level = severity(cell.code);
-      if (cell.code === 'ND' || cell.code === '') {
-        add({
-          id: `${id}:last-pay-nd`,
-          tradelineId: id,
-          inquiryId: null,
-          severity: 'correct',
-          pressure: 3,
-          category: 'dates',
-          title: 'Payment month is blank on the grid',
-          plain: `${name} gives ${formatLong(lastPayment)} as the last payment, but that month is coded no-data.`,
-          facts: `${payMonth} is coded ${cell.code || 'blank'}.`,
-          law: LAW_ACCURACY,
-          lawPlain: 'A reported payment has to appear in the payment history for that month.',
-          demand: 'Correct the grid or delete the last-payment date. If both cannot be made true, delete the tradeline.',
-        });
-      } else if (level != null && level >= 1) {
+      if (level != null && level >= 1) {
         add({
           id: `${id}:last-pay-late`,
           tradelineId: id,
           inquiryId: null,
-          severity: 'delete',
-          pressure: 5,
+          severity: 'watch',
+          confidence: 'verify',
+          mail: false,
+          pressure: 2,
           category: 'dates',
-          title: 'Payment date lands on a late or charge-off month',
-          plain: `${name} says a payment was made ${formatLong(lastPayment)}, but ${payMonth} is coded ${cell.code}, not a payment received.`,
+          title: 'Payment date lands on a late or charge-off month (check statement)',
+          plain: `${name} lists a last payment on ${formatLong(lastPayment)}, while ${payMonth} is coded ${cell.code}. A partial or late payment can legitimately post in a delinquent month; confirm against your statement before disputing.`,
           facts: `Date of last payment ${formatLong(lastPayment)} falls in ${payMonth}, coded ${cell.code}.`,
           law: `${LAW_ACCURACY} ${LAW_FURNISH}`,
-          lawPlain: 'This is the date-versus-grid break. The furnisher cannot verify both fields. Section 611 requires the bureau to delete what it cannot verify.',
-          demand: 'Delete the tradeline unless the furnisher produces one payment history in which that month shows the payment they claim.',
+          lawPlain: 'Verify whether you made a full on-time payment that month. If you did, dispute the late code with proof of payment.',
+          demand: 'Confirm against your payment record before mailing.',
         });
       }
-    } else if (historyContainsMonth(tradeline.paymentHistory, payMonth)) {
-      add({
-        id: `${id}:last-pay-missing-cell`,
-        tradelineId: id,
-        inquiryId: null,
-        severity: 'correct',
-        pressure: 3,
-        category: 'dates',
-        title: 'Payment month is missing from the grid',
-        plain: `${name} reports a last payment in ${payMonth}, inside the history window, with no cell for that month.`,
-        facts: `Last payment ${formatLong(lastPayment)} has no matching history month.`,
-        law: LAW_ACCURACY,
-        lawPlain: 'A missing month in the middle of a reported history is an incomplete file.',
-        demand: 'Complete the month or delete the tradeline.',
-      });
     }
   }
 
   if (opened && !collection) {
     const openMonth = monthKey(opened);
-    const early = history.filter((row) => row.ym < openMonth && row.code && row.code !== 'ND');
+    const early = history.filter((row) => !row.uncertain && row.ym < openMonth && row.code && row.code !== 'ND');
     if (early.length > 0) {
       add({
         id: `${id}:history-before-open`,
@@ -590,15 +578,17 @@ function scanTradeline(tradeline, file, reportDate, add) {
       id: `${id}:ladder-${jump.to.ym}`,
       tradelineId: id,
       inquiryId: null,
-      severity: 'delete',
-      pressure: 4,
+      severity: 'watch',
+      confidence: 'verify',
+      mail: false,
+      pressure: 2,
       category: 'dates',
-      title: 'Delinquency skips a month on the grid',
-      plain: `${name} jumps from ${jump.from.code} in ${jump.from.ym} to ${jump.to.code} in ${jump.to.ym}. A past-due account ages one bucket at a time.`,
+      title: 'Delinquency jumps more than one 30-day step on the grid',
+      plain: `${name} moves from ${jump.from.code} in ${jump.from.ym} to ${jump.to.code} in ${jump.to.ym}. Confirm against your statements or pair with a DOFD or cross-bureau conflict.`,
       facts: `${jump.from.ym}:${jump.from.code} then ${jump.to.ym}:${jump.to.code}.`,
-      law: `${LAW_ACCURACY} Industry Metro 2 payment history must age 30 days at a time.`,
-      lawPlain: 'Skipping from current to 90, or 30 to 120, means the history was edited or mis-coded. A furnisher that cannot show the missing months has an incomplete file.',
-      demand: 'Delete the tradeline unless the missing severity months are produced and they still match the other dates.',
+      law: LAW_ACCURACY,
+      lawPlain: 'An unexpected jump in delinquency severity can point to a reporting error, especially if another bureau shows a different sequence.',
+      demand: 'Use as supporting evidence alongside a verified date or cross-bureau discrepancy.',
     });
   }
 
@@ -647,7 +637,7 @@ function scanTradeline(tradeline, file, reportDate, add) {
   }
 
   const newest = newestCoded(tradeline.paymentHistory);
-  if (kind === 'current' && newest && (severity(newest.code) ?? 0) >= 1) {
+  if (kind === 'current' && newest && !newest.uncertain && (severity(newest.code) ?? 0) >= 1) {
     add({
       id: `${id}:current-but-late`,
       tradelineId: id,
@@ -715,7 +705,9 @@ function scanTradeline(tradeline, file, reportDate, add) {
     });
   }
 
-  if (tradeline.balance != null && tradeline.balance > 0) {
+  const isDeferredStudentLoan = /student|education|aidvantage|navient|nelnet|mohela|fedloan|deferred|forbearance/i.test(`${tradeline.creditor} ${tradeline.accountType} ${tradeline.remarks}`)
+    && !derogatory && (tradeline.pastDue ?? 0) === 0;
+  if (tradeline.balance != null && tradeline.balance > 0 && !isDeferredStudentLoan) {
     const cap = Math.max(tradeline.highBalance ?? 0, tradeline.creditLimit ?? 0);
     if (cap > 0 && tradeline.balance > cap + Math.max(50, cap * 0.1)) {
       add({
@@ -830,7 +822,7 @@ function scanTradeline(tradeline, file, reportDate, add) {
     }
   }
 
-  if (reported && reportDate && !closed && kind !== 'chargeoff' && kind !== 'collection' && reportDate.getTime() - reported.getTime() > 10368000000) {
+  if (reported && reportDate && !closed && !tradeline.isClosed && kind !== 'chargeoff' && kind !== 'collection' && reportDate.getTime() - reported.getTime() > 10368000000) {
     add({
       id: `${id}:stale-report`,
       tradelineId: id,
@@ -897,10 +889,13 @@ function scanTradeline(tradeline, file, reportDate, add) {
     const key = accountKey(tradeline);
     if (!key || key !== accountKey(other)) continue;
     if (tradeline.bureau === other.bureau) {
-      // Equifax prints only the last four digits (*DDDD), so the same creditor can have
-      // two different accounts that share those digits. Different open dates mean different accounts.
+      // Bureaus mask account numbers (*DDDD or XXXXXX), so distinct accounts from the same lender
+      // (such as student loans or refinanced loans) can share visible digits.
       const otherOpened = parseDate(other.dateOpened);
-      if (opened && otherOpened && monthKey(opened) !== monthKey(otherOpened)) continue;
+      if (opened && otherOpened && toIso(opened) !== toIso(otherOpened)) continue;
+      const masked = /[*X]/i.test(`${tradeline.accountNumber} ${other.accountNumber}`);
+      if (masked && tradeline.highBalance != null && other.highBalance != null && Math.abs(tradeline.highBalance - other.highBalance) > 50) continue;
+      if (masked && tradeline.balance != null && other.balance != null && Math.abs(tradeline.balance - other.balance) > 50) continue;
       for (const side of [tradeline, other]) {
         add({
           id: `${side.id}:duplicate-${tradeline.id}-${other.id}`,
@@ -915,44 +910,6 @@ function scanTradeline(tradeline, file, reportDate, add) {
           law: LAW_ACCURACY,
           lawPlain: 'One debt, one tradeline. A double entry double-counts the harm.',
           demand: 'Delete the duplicate. Keep at most one tradeline, and only if its dates agree.',
-        });
-      }
-    }
-    const clashes = [];
-    if (tradeline.balance != null && other.balance != null) {
-      const gap = Math.abs(tradeline.balance - other.balance);
-      const scale = Math.max(Math.abs(tradeline.balance), Math.abs(other.balance), 1);
-      if (gap > Math.max(50, scale * 0.05)) clashes.push(`balance ${money(tradeline.balance)} versus ${money(other.balance)}`);
-    }
-    const dofdMonth = dofd ? monthKey(dofd) : null;
-    const otherDofd = parseDate(other.dofd);
-    if (dofdMonth && otherDofd && dofdMonth !== monthKey(otherDofd)) clashes.push(`first delinquency ${dofdMonth} versus ${monthKey(otherDofd)}`);
-    if (opened && parseDate(other.dateOpened) && monthKey(opened) !== monthKey(parseDate(other.dateOpened))) {
-      clashes.push(`opened ${monthKey(opened)} versus ${monthKey(parseDate(other.dateOpened))}`);
-    }
-    if (lastPayment && parseDate(other.dateOfLastPayment) && monthKey(lastPayment) !== monthKey(parseDate(other.dateOfLastPayment))) {
-      clashes.push(`last payment ${monthKey(lastPayment)} versus ${monthKey(parseDate(other.dateOfLastPayment))}`);
-    }
-    if (kind !== 'unknown' && statusClass(other.status) !== 'unknown' && kind !== statusClass(other.status)) {
-      clashes.push(`status “${tradeline.status}” versus “${other.status}”`);
-    }
-    if (clashes.length > 0 && tradeline.bureau !== other.bureau) {
-      const facts = `Account ending ${last4(tradeline.accountNumber)}. ${clashes.join('; ')}.`;
-      for (const side of [tradeline, other]) {
-        const opposite = side.id === tradeline.id ? other : tradeline;
-        add({
-          id: `${side.id}:cross-${tradeline.id}-${other.id}`,
-          tradelineId: side.id,
-          inquiryId: null,
-          severity: 'delete',
-          pressure: 5,
-          category: 'cross',
-          title: 'Bureaus disagree on the same account',
-          plain: `${bureauName(side.bureau)} and ${bureauName(opposite.bureau)} do not match on ${side.creditor}: ${clashes.join('; ')}.`,
-          facts,
-          law: `${LAW_ACCURACY} ${LAW_DELETE}`,
-          lawPlain: "The same furnisher file cannot be two different balances or two different first-delinquency dates. At least one bureau is inaccurate. Each bureau must delete the copy it cannot reconcile to a single set of fields.",
-          demand: "Delete this bureau's tradeline unless it is corrected to one set of facts that also matches the payment grid. Quote the other bureau's figures so a 'verified' response cannot ignore the conflict.",
         });
       }
     }

@@ -1,11 +1,12 @@
 import {
+  CHARGE_OFF_RE,
   blankToEmpty,
   clean,
   iso,
   makeInquiry,
   makeTradeline,
-  moneyOrNull,
   normalizeHistoryCode,
+  takeAllMoney,
   takeDate,
   takeMoney,
 } from './common.mjs';
@@ -23,7 +24,7 @@ export function parseTransunion(text) {
   const lines = source.split('\n').map((line) => line.trim());
   const reportDate = detectTuDate(source, lines);
   const consumerName = detectTuName(lines);
-  const personal = extractTuPersonal(lines, consumerName);
+  const personal = extractTuPersonal(lines, consumerName, source);
   const tradelines = extractTuAccounts(lines, reportDate);
   const inquiries = extractTuInquiries(lines, reportDate);
   const publicRecords = extractTuPublicRecords(source);
@@ -48,7 +49,9 @@ function normalizeTuText(text) {
     .replace(/Installmen\s*t/gi, 'Installment')
     .replace(/Maximum Delinquenc\s*y/gi, 'Maximum Delinquency')
     .replace(/informatio\s*n/gi, 'information')
-    .replace(/Transferre\s*d/gi, 'Transferred');
+    .replace(/Transferre\s*d/gi, 'Transferred')
+    .replace(/COMENITYCA\s+PITALBANK\/\s*GASBUDDY/gi, 'COMENITYCAPITALBANK/GASBUDDY')
+    .replace(/COMMUNITIE\s+S\b/gi, 'COMMUNITIES');
 }
 
 function detectTuDate(text, lines) {
@@ -62,19 +65,56 @@ function detectTuDate(text, lines) {
 function detectTuName(lines) {
   const idx = lines.findIndex((line) => /^Personal Credit Report for:?$/i.test(line));
   if (idx >= 0) return clean(lines[idx + 1]);
-  const nameIdx = lines.findIndex((line) => /^Name$/i.test(line));
-  if (nameIdx >= 0) return clean(lines[nameIdx + 1]);
+  const nameIdx = lines.findIndex((line) => /^Name\b/i.test(line));
+  if (nameIdx >= 0) {
+    const same = clean(lines[nameIdx].replace(/^Name\s*/i, ''));
+    return same || clean(lines[nameIdx + 1]);
+  }
   return '';
 }
 
-function extractTuPersonal(lines, consumerName) {
+function extractTuPersonal(lines, consumerName, source = '') {
   const names = consumerName ? [consumerName] : [];
   const addresses = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    if (/^(Current Address|Other Address)$/i.test(lines[i]) && lines[i + 1]) addresses.push(clean(lines[i + 1]));
-    if (/^Name$/i.test(lines[i]) && lines[i + 1] && !/Account/i.test(lines[i + 1])) names.push(clean(lines[i + 1]));
+  const employers = [];
+  const end = lines.findIndex((line) => /^(Public Records|Accounts)$/i.test(line));
+  const slice = lines.slice(0, end > 0 ? end : Math.min(lines.length, 140));
+  const sliceText = slice.join('\n');
+  const dob = iso((sliceText.match(/Date of Birth\s+(\d{1,2}\/\d{1,2}\/\d{4})/i) || [])[1] || '');
+  const ssn = ((sliceText.match(/SSN\s+([X*\d-]{7,11})/i) || [])[1] || '').trim();
+  for (let i = 0; i < slice.length; i += 1) {
+    const line = slice[i];
+    const addrSame = /^(?:Current Address|Other Address)\s+(.+)$/i.exec(line);
+    if (addrSame && /\d/.test(addrSame[1])) {
+      addresses.push(clean(addrSame[1]));
+      continue;
+    }
+    if (/^(Current Address|Other Address)$/i.test(line) && slice[i + 1]) {
+      addresses.push(clean(slice[i + 1]));
+      continue;
+    }
+    const nameSame = /^Name\s+([A-Z][A-Z .'-]{3,})$/i.exec(line);
+    if (nameSame && !/Account|Requested/i.test(nameSame[1])) {
+      names.push(clean(nameSame[1]));
+      continue;
+    }
+    if (/^Name$/i.test(line) && slice[i + 1] && !/Account|Requested/i.test(slice[i + 1])) {
+      names.push(clean(slice[i + 1]));
+      continue;
+    }
+    if (/^Employer\b/i.test(line)) {
+      const same = clean(line.replace(/^Employer\s*/i, ''));
+      const cand = same && !/Position|Date Verified/i.test(same) ? same : clean(slice[i + 1] || '');
+      if (cand && !/^(None|Position|Date Verified|Occupation)$/i.test(cand) && cand.length > 2) employers.push(cand);
+    }
   }
-  return { names: [...new Set(names.filter(Boolean))], addresses: [...new Set(addresses)] };
+  return {
+    names: [...new Set(names.filter(Boolean))],
+    addresses: [...new Set(addresses)],
+    employers: [...new Set(employers)],
+    dob: dob || null,
+    ssn: ssn || null,
+  };
 }
 
 function extractTuAccounts(lines, reportDate) {
@@ -82,11 +122,12 @@ function extractTuAccounts(lines, reportDate) {
   for (let i = 0; i < lines.length; i += 1) {
     if (/^Account Name\s+Account Number$/i.test(lines[i])) starts.push(i);
   }
+  const endInq = lines.findIndex((line) => /^Inquiries$/i.test(line));
   const accounts = [];
   for (let s = 0; s < starts.length; s += 1) {
     const from = starts[s] + 1;
-    const to = s + 1 < starts.length ? starts[s + 1] : lines.length;
-    const block = lines.slice(from, to).filter((line) => line && !/^\d+\s*\/\s*\d+$/.test(line));
+    const nextStart = s + 1 < starts.length ? starts[s + 1] : (endInq > from ? endInq : lines.length);
+    const block = lines.slice(from, nextStart).filter((line) => line && !/^\d+\s*\/\s*\d+$/.test(line));
     const tradeline = tradelineFromTuBlock(block, reportDate);
     if (tradeline) accounts.push(tradeline);
   }
@@ -94,7 +135,7 @@ function extractTuAccounts(lines, reportDate) {
 }
 
 function valueAfter(block, label) {
-  const index = block.findIndex((line) => new RegExp(`^${label}$`, 'i').test(line) || new RegExp(`^${label}\\b`, 'i').test(line) && line.length < 90);
+  const index = block.findIndex((line) => new RegExp(`^${label}$`, 'i').test(line) || (new RegExp(`^${label}\\b`, 'i').test(line) && line.length < 110));
   if (index < 0) return '';
   const line = block[index];
   if (line.length > label.length + 2 && !/^Account Name/i.test(line)) {
@@ -104,9 +145,52 @@ function valueAfter(block, label) {
   return block[index + 1] || '';
 }
 
+function parseMmYyyy(value) {
+  const m = /^(\d{1,2})\/(\d{4})$/.exec(String(value || '').trim());
+  if (!m) return null;
+  const month = Number(m[1]);
+  const year = Number(m[2]);
+  if (month < 1 || month > 12 || year < 1990 || year > 2100) return null;
+  return `${year}-${String(month).padStart(2, '0')}-01`;
+}
+
+function cleanTuStatus(raw) {
+  let s = clean(String(raw || '').replace(/[<>]/g, ''));
+  s = s.replace(/^(?:\$[\d,]+(?:\.\d{2})?\s+|\d{1,2}\/\d{1,2}\/\d{2,4}\s+)+/g, '');
+  s = s.replace(/\s+\$[\d,]+\s+per month.*$/i, '');
+  s = s.replace(/\s+Paid Monthly.*$/i, '');
+  s = s.replace(/\s+\d{1,2}\/\d{4}\b.*$/i, '');
+  s = s.replace(/\s+\d{1,2}\/\d{1,2}\/\d{2,4}.*$/i, '');
+  s = s.replace(/\s+Account information disputed.*$/i, '');
+  return blankToEmpty(s);
+}
+
+// Extract the MOST RECENT dollar amount from TransUnion historical prose like:
+// "High balance of $281 from 06/2026 to 06/2026; $296 from 07/2026 to 07/2026; $333 from 08/2026 to 12/2026"
+function latestHistoricalAmount(text, phrase) {
+  const chainPattern = /\$[\d,]+(?:\.\d{2})?\s+from\s+\d{2}\/\d{4}\s+to\s+\d{2}\/\d{4}(?:\s*;\s*\$[\d,]+(?:\.\d{2})?\s+from\s+\d{2}\/\d{4}\s+to\s+\d{2}\/\d{4})*/i;
+  if (/Credit limit/i.test(phrase)) {
+    const m = new RegExp(`${phrase}\\s+(${chainPattern.source})`, 'i').exec(String(text || ''));
+    if (m) {
+      const entries = [...m[1].matchAll(/(\$[\d,]+(?:\.\d{2})?)\s+from\s+\d{2}\/\d{4}/gi)].map((hit) => takeMoney(hit[1])).filter((v) => v != null);
+      if (entries.length) return entries[entries.length - 1];
+    }
+    const fallback = new RegExp(`${phrase}\\s+(\\$[\\d,]+(?:\\.\\d{2})?)`, 'i').exec(String(text || ''));
+    return fallback ? takeMoney(fallback[1]) : null;
+  }
+  const creditClause = new RegExp(`Credit limit of\\s+${chainPattern.source}`, 'gi');
+  const cleaned = String(text || '').replace(creditClause, ' ');
+  const re = new RegExp(`${phrase}\\s+([\\s\\S]{0,360}?)(?=\\b(?:Credit limit of|High balance of|Maximum Delinquency|Remarks|Payment History|Account Name)\\b|$)`, 'i');
+  const m = re.exec(cleaned);
+  if (!m) return null;
+  const histEntries = [...m[1].matchAll(/(\$[\d,]+(?:\.\d{2})?)\s+from\s+\d{2}\/\d{4}/gi)].map((hit) => takeMoney(hit[1])).filter((v) => v != null);
+  if (histEntries.length) return histEntries[histEntries.length - 1];
+  return takeMoney(m[1]);
+}
+
 function tradelineFromTuBlock(block, reportDate) {
   if (!block.length) return null;
-  const nameLine = block.find((line) => !/^(Address|Date Opened|Loan Type|Account Name)/i.test(line)) || block[0];
+  const nameLine = block.find((line) => !/^(Address|Date Opened|Loan Type|Account Name|\d+\s*\/\s*\d+|Your TransUnion)/i.test(line)) || block[0];
   const parsedName = splitNameAndAccount(nameLine);
   if (!parsedName.creditor) return null;
   const text = block.join('\n');
@@ -119,54 +203,106 @@ function tradelineFromTuBlock(block, reportDate) {
   const statusLine = findStatusLine(block);
   const closedLine = findClosedLine(block);
   const collectionLine = block.find((line) => /Original Creditor/i.test(line) && /Past Due|High Balance/i.test(line));
-  const collectionValues = collectionLine ? valueAfter(block, collectionLine) : '';
+  const collectionValues = collectionLine ? valueAfter(block, collectionLine.replace(/[.*+?^$()|[\]\\]/g, '\\$&')) : '';
   const originalCreditor = collectionValues
     ? clean(collectionValues.replace(/^\$[\d,.]+\s*/, '').replace(/\s+\$[\d,.]+\s*$/, ''))
     : '';
-  const removal = (text.match(/Estimated month and year this item will be removed[\s\S]{0,80}?(\d{1,2}\/\d{4})/i) || [])[1]
-    || (closedLine.match(/(\d{1,2}\/\d{4})/) || [])[1]
-    || null;
+
+  let removalIso = null;
+  const remIdx = block.findIndex((line) => /Estimated month and year this item will be removed/i.test(line));
+  if (remIdx >= 0) {
+    const remWindow = `${block[remIdx]} ${block[remIdx + 1] || ''}`;
+    const remMatch = /(?:^|\s)(\d{2}\/\d{4})(?=\s|$)/.exec(remWindow);
+    if (remMatch) removalIso = parseMmYyyy(remMatch[1]);
+  }
   const history = parseTuHistory(block);
-  const remarks = block.slice(block.findIndex((line) => /^Remarks$/i.test(line)) + 1).filter((line) => !/^Payment History$/i.test(line) && !new RegExp(`^${MONTH}`).test(line)).slice(0, 3).join(' ');
+  const remarksIdx = block.findIndex((line) => /^Remarks$/i.test(line));
+  const remarks = remarksIdx >= 0
+    ? block.slice(remarksIdx + 1).filter((line) => !/^Payment History$/i.test(line) && !new RegExp(`^${MONTH}`).test(line) && !/^(?:[X<>\d]{1,3}|OK|CO|ND|N\/R)(?:\s+(?:[X<>\d]{1,3}|OK|CO|ND|N\/R))*$/i.test(line)).slice(0, 2).join(' ')
+    : '';
   const balance = takeMoney(loanLine) ?? takeMoney(text.match(/Balance\s+Date Updated\n([^\n]+)/i)?.[1] || '');
-  const pastDue = collectionValues ? takeMoney(collectionValues.split(/\s+/).slice(-1)[0] === collectionValues ? collectionValues : collectionValues) : takeMoney((text.match(/Past Due\s*\n?\s*(\$[\d,]+)/i) || [])[1] || '');
-  const highBalance = takeMoney((text.match(/High Balance(?: \(Hist\.\))?\s*\n?\s*(\$[\d,]+)/i) || [])[1] || '')
-    || takeMoney((text.match(/High balance of (\$[\d,]+)/i) || [])[1] || '');
-  const creditLimit = takeMoney((text.match(/Credit Limit(?: \(Hist\.\))?\s*\n?\s*(\$[\d,]+)/i) || [])[1] || '')
-    || takeMoney((text.match(/Credit limit of (\$[\d,]+)/i) || [])[1] || '');
-  const status = blankToEmpty(statusLine.replace(/[<>]/g, ''));
+  const pastDue = collectionValues
+    ? takeMoney(collectionValues)
+    : takeMoney((text.match(/Past Due\s*\n\s*(\$[\d,]+)/i) || [])[1] || '');
+
+  let highBalance = latestHistoricalAmount(text, 'High balance of');
+  if (highBalance == null) {
+    const hbIdx = block.findIndex((line) => /\bHigh Balance\b/i.test(line) && !/\(Hist\.\)/i.test(line));
+    if (hbIdx >= 0 && block[hbIdx + 1]) {
+      const hdr = block[hbIdx];
+      const val = block[hbIdx + 1];
+      if (/^Payment Received\s+Last Payment Made\s+High Balance/i.test(hdr)) {
+        const afterDate = val.replace(/^.*?\d{1,2}\/\d{1,2}\/\d{2,4}\s*/, '');
+        if (afterDate !== val) highBalance = takeMoney(afterDate);
+      } else if (/^High Balance\b/i.test(hdr)) {
+        highBalance = takeMoney(val);
+      }
+    }
+  }
+
+  let creditLimit = latestHistoricalAmount(text, 'Credit limit of');
+  if (creditLimit == null) {
+    const clIdx = block.findIndex((line) => /^Credit Limit\b/i.test(line) && !/\(Hist\.\)/i.test(line));
+    if (clIdx >= 0 && block[clIdx + 1]) {
+      const m = /^(\$[\d,]+)/.exec(block[clIdx + 1].trim());
+      if (m) creditLimit = takeMoney(m[1]);
+    }
+  }
+
+  const status = cleanTuStatus(statusLine);
+  const respMatch = /(Individual Account|Joint Account|Authorized User|Co-?Maker|Participant on Account)/i.exec(openedLine);
+  const responsibility = respMatch ? clean(respMatch[1]) : '';
+  const accountTypeFromOpened = openedLine
+    .replace(/^\d{1,2}\/\d{1,2}\/\d{2,4}\s+/, '')
+    .replace(/^(Individual Account|Joint Account|Authorized User|Co-?Maker|Participant on Account)\s+/i, '');
+  const accountType = clean((loanLine.match(/^[A-Za-z][A-Za-z /]+/) || [])[0] || accountTypeFromOpened);
+  const isCollection = /\bcollection\b|factoring|debt buyer/i.test(`${status} ${loanLine} ${openedLine} ${remarks}`);
+  const isChargeOff = CHARGE_OFF_RE.test(`${status} ${remarks}`);
+  const dateClosed = takeDate(closedLine);
+  const isClosed = Boolean(dateClosed) || /\bclosed\b|\bsold\b|\btransfer(?:red)?\b|\bpaid\b/i.test(`${status} ${remarks}`);
+
   return makeTradeline({
     bureau: 'transunion',
     reportDate,
     creditor: parsedName.creditor,
     accountNumber: parsedName.accountNumber,
-    accountType: clean((loanLine.match(/^[A-Za-z][A-Za-z /]+/) || [])[0] || openedLine.replace(/^\d{1,2}\/\d{1,2}\/\d{2,4}\s+/, '')),
+    accountType,
     status,
     dateOpened: takeDate(openedLine),
-    dateClosed: takeDate(closedLine),
+    dateClosed,
     dateReported: takeDate((loanLine.match(/(\d{1,2}\/\d{1,2}\/\d{2,4})\s*$/) || [])[1] || loanLine),
     dateOfLastPayment: takeDate(payLine),
     dateOfLastActivity: null,
     dofd: takeDate((text.match(/Date of First Delinquency[:\s]+([0-9/]+)/i) || [])[1]),
-    scheduledRemoval: removal ? iso(`01/${removal}`) || iso(removal) : null,
+    scheduledRemoval: removalIso,
     balance,
-    pastDue: pastDue ?? ( /past due/i.test(status) ? balance : null),
+    pastDue: pastDue ?? (/past due/i.test(status) ? balance : null),
     highBalance,
     creditLimit,
-    monthlyPayment: takeMoney(block[2] || ''),
+    monthlyPayment: takeMoney((text.match(/(\$[\d,]+)\s+per month/i) || [])[1] || ''),
     paymentHistory: history,
     remarks: clean(remarks),
     originalCreditor: originalCreditor && !/^\$/.test(originalCreditor) ? originalCreditor : '',
-    isCollection: /collection|factoring|debt buyer/i.test(`${status} ${loanLine} ${remarks}`),
-    isChargeOff: /charge-?off|charged off/i.test(`${status} ${remarks}`),
+    isCollection,
+    isChargeOff,
+    isClosed,
+    responsibility,
     terms: /1 Month|Paid Monthly|per month/i.test(text) ? clean((text.match(/(\$[\d,]+ per month[^\n]*|Paid Monthly|1 Month)/i) || [])[1] || '') : '',
   });
 }
 
 function splitNameAndAccount(line) {
   const text = clean(line);
-  const match = /^(.*\S)\s+([0-9X*][0-9X*\s]{3,})$/i.exec(text);
-  if (match) return { creditor: clean(match[1]), accountNumber: clean(match[2]).replace(/\s+/g, '') };
+  // Account number at end of line: starts with a digit (so it NEVER eats English words like ONE/FIRST/DIVISION)
+  // and may contain internal PDF-extracted spaces before masked asterisks (e.g. "5178058580 86****", "15 CTCC0*** *", "369611838* ***")
+  const masked = /^(.*?\S)\s+(\d[0-9A-Z*X\s-]*\*[0-9A-Z*X\s-]*)$/i.exec(text);
+  if (masked) {
+    return { creditor: clean(masked[1]), accountNumber: clean(masked[2]).replace(/\s+/g, '') };
+  }
+  const digits = /^(.*?\S)\s+(\d[0-9*X\s-]{5,})$/i.exec(text);
+  if (digits) {
+    return { creditor: clean(digits[1]), accountNumber: clean(digits[2]).replace(/\s+/g, '') };
+  }
   return { creditor: text, accountNumber: '' };
 }
 
@@ -192,7 +328,7 @@ function parseTuHistory(block) {
   const history = [];
   for (let i = 0; i < block.length; i += 1) {
     const headers = [...block[i].matchAll(new RegExp(`${MONTH}\\s+(\\d{4})`, 'g'))];
-    if (headers.length < 2) continue;
+    if (headers.length < 1) continue;
     const months = headers.map((match) => ({ month: match[1], year: match[2] }));
     const codes = [];
     for (let j = i + 1; j < block.length && codes.length < months.length; j += 1) {
@@ -215,29 +351,72 @@ function parseTuHistory(block) {
 }
 
 function extractTuInquiries(lines, reportDate) {
+  const start = lines.findIndex((line) => /^Inquiries$/i.test(line));
+  if (start < 0) return [];
+  const end = lines.findIndex((line, idx) => idx > start && /^(Promotional opt-out|SUMMARY OF RIGHTS)/i.test(line));
+  const slice = lines.slice(start, end > start ? end : lines.length);
   const inquiries = [];
   let kind = 'hard';
-  for (let i = 0; i < lines.length; i += 1) {
-    if (/^Regular Inquiries$/i.test(lines[i])) kind = 'hard';
-    if (/^Promotional Inquiries$/i.test(lines[i]) || /^Account Review Inquiries$/i.test(lines[i])) kind = 'soft';
-    const match = /^(.+?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4})$/.exec(lines[i]);
+  let lastName = '';
+  for (let i = 0; i < slice.length; i += 1) {
+    const line = slice[i];
+    if (/^Regular Inquiries$/i.test(line)) { kind = 'hard'; lastName = ''; continue; }
+    if (/^Promotional Inquiries$/i.test(line) || /^Account Review Inquiries$/i.test(line)) { kind = 'soft'; lastName = ''; continue; }
+    // Continuation line with only dates (e.g. "09/15/2026 08/15/2026")
+    if (lastName && /^(?:\d{1,2}\/\d{1,2}\/\d{2,4}(?:[,\s]+|$))+$/.test(line)) {
+      const dates = line.match(/\d{1,2}\/\d{1,2}\/\d{2,4}/g) || [];
+      for (const d of dates) {
+        inquiries.push(makeInquiry({ bureau: 'transunion', reportDate, name: lastName, date: iso(d), kind }));
+      }
+      continue;
+    }
+    const match = /^(.+?)\s+(\d{1,2}\/\d{1,2}\/\d{2,4}(?:[,\s]+\d{1,2}\/\d{1,2}\/\d{2,4})*)$/.exec(line);
     if (!match) continue;
-    if (/^(Date|Phone|File|Page)/i.test(match[1])) continue;
-    if (match[1].length < 3 || match[1].length > 40) continue;
-    if (!lines.slice(Math.max(0, i - 30), i).some((line) => /Inquir/i.test(line))) continue;
-    inquiries.push(makeInquiry({
-      bureau: 'transunion',
-      reportDate,
-      name: match[1],
-      date: iso(match[2]),
-      kind,
-    }));
+    if (/^(Date|Phone|File|Page|Location|Permissible|Requested|Estimated)/i.test(match[1])) continue;
+    if (match[1].length < 3 || match[1].length > 55) continue;
+    lastName = clean(match[1]);
+    const dates = match[2].match(/\d{1,2}\/\d{1,2}\/\d{2,4}/g) || [];
+    for (const d of dates) {
+      inquiries.push(makeInquiry({
+        bureau: 'transunion',
+        reportDate,
+        name: lastName,
+        date: iso(d),
+        kind,
+      }));
+    }
   }
   return inquiries;
 }
 
 function extractTuPublicRecords(text) {
-  if (!/Public Records/i.test(text)) return [];
-  if (/no public records/i.test(text)) return [];
-  return [];
+  const start = text.search(/^\s*Public Records\s*$/im);
+  if (start < 0) return [];
+  const end = text.slice(start + 14).search(/^\s*Accounts\s*$/im);
+  const section = end > 0 ? text.slice(start, start + 14 + end) : text.slice(start, start + 1500);
+  if (/no public records/i.test(section)) return [];
+  const records = [];
+  const bkMatch = /CHAPTER\s+(7|11|13)\s+BANKRUPTCY|BANKRUPTCY/i.exec(section);
+  if (bkMatch) {
+    const chapter = bkMatch[1] ? Number(bkMatch[1]) : null;
+    const filed = (section.match(/Date Filed[\s\S]{0,80}?(\d{1,2}\/\d{1,2}\/\d{4})/i) || [])[1];
+    const paid = (section.match(/Date Paid[\s\S]{0,80}?(\d{1,2}\/\d{1,2}\/\d{4})/i) || [])[1];
+    const docket = (section.match(/Docket Number[\s\S]{0,120}?\b(\d{5,12}[A-Z0-9]*)\b/i) || [])[1] || '';
+    const court = (section.match(/Court Name[\s\S]{0,120}?\n\s*([A-Z][A-Z .'-]{4,40})\s+\d{5,}/i) || [])[1] || '';
+    const removal = (section.match(/Estimated month and year this item will be removed[\s\S]{0,200}?(\d{2}\/\d{4})/i) || [])[1] || '';
+    if (filed) {
+      records.push({
+        bureau: 'transunion',
+        type: 'bankruptcy',
+        chapter,
+        filed: iso(filed),
+        discharged: paid ? iso(paid) : null,
+        scheduledRemoval: parseMmYyyy(removal),
+        caseNumber: clean(docket),
+        court: clean(court),
+        status: /discharged/i.test(section) ? 'discharged' : '',
+      });
+    }
+  }
+  return records;
 }

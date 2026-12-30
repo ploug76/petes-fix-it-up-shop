@@ -47,7 +47,7 @@ async function readPdf(file) {
     state.status = 'Experian printable pages need on-device OCR. Nothing is uploaded.';
     render();
     const pages = extracted.pages
-      .filter((page) => /Account name|Collection accounts|Open accounts|Closed accounts/i.test(page.rows.map((row) => row.text).join('\n')))
+      .filter((page) => /Personal information|Account name|Collection accounts|Open accounts|Closed accounts|Public records|Bankruptcy/i.test(page.rows.map((row) => row.text).join('\n')))
       .map((page) => page.pageNumber);
     const ocrText = await ocrPdfPages(extracted.doc, pages.length ? pages : extracted.pages.map((page) => page.pageNumber), (message) => {
       state.status = message;

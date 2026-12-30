@@ -1,16 +1,41 @@
 import {
+  CHARGE_OFF_RE,
   blankToEmpty,
   clean,
   iso,
   makeInquiry,
   makeTradeline,
-  moneyOrNull,
   normalizeHistoryCode,
   takeDate,
   takeMoney,
 } from './common.mjs';
 
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const EXP_LABELS = [
+  'Account name',
+  'Account number',
+  'Original creditor',
+  'Company sold',
+  'Account type',
+  'Date opened',
+  'Open/closed',
+  'Status updated',
+  'Status',
+  'Balance updated',
+  'Balance',
+  'Credit limit',
+  'Credit usage',
+  'Monthly payment',
+  'Highest balance',
+  'Original balance',
+  'Past due amount',
+  'Recent Payment',
+  'Recent payment',
+  'Terms',
+  'Responsibility',
+  'Your statement',
+];
+
+const EXP_LABEL_RE = new RegExp(`\\b(?:${EXP_LABELS.map((l) => l.replace(/[/]/g, '\\/')).join('|')})\\b`, 'i');
 
 export function isExperianReport(text) {
   const sample = String(text ?? '');
@@ -53,11 +78,15 @@ export function parseExperian(text) {
   };
 }
 
+function fixOcrDate(str) {
+  return String(str || '').replace(/,(\d{4})/g, ', $1').replace(/\s+/g, ' ').trim();
+}
+
 function detectExperianDate(text) {
-  const generated = /Date generated:\s*([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})/i.exec(text);
-  if (generated) return iso(generated[1]);
-  const data = /Experian data\s+(\d{1,2}\/\d{1,2}\/\d{2,4}|[A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})/i.exec(text);
-  return data ? iso(data[1]) : null;
+  const generated = /Date generated:\s*([A-Za-z]{3,9}\s+\d{1,2},\s*\d{4})/i.exec(text);
+  if (generated) return iso(fixOcrDate(generated[1]));
+  const data = /Experian data\s+(\d{1,2}\/\d{1,2}\/\d{2,4}|[A-Za-z]{3,9}\s+\d{1,2},\s*\d{4})/i.exec(text);
+  return data ? iso(fixOcrDate(data[1])) : null;
 }
 
 function detectExperianName(lines, text) {
@@ -71,17 +100,53 @@ function detectExperianName(lines, text) {
 function extractExperianPersonal(lines, consumerName) {
   const names = consumerName ? [consumerName] : [];
   const addresses = [];
-  const aka = lines.findIndex((line) => /^Also known as$/i.test(line));
-  if (aka >= 0 && lines[aka + 1] && !/Year of birth|Personal/i.test(lines[aka + 1])) names.push(clean(lines[aka + 1]));
-  for (let i = 0; i < lines.length; i += 1) {
-    if (/^Addresses$/i.test(lines[i])) {
-      for (let j = i + 1; j < Math.min(lines.length, i + 12); j += 1) {
-        if (/Employers|Personal statements|Year of birth/i.test(lines[j])) break;
-        if (/\d/.test(lines[j]) || /[A-Z]{2}\s+\d{5}/.test(lines[j])) addresses.push(clean(lines[j]));
+  const employers = [];
+  let dob = null;
+
+  // Scan ALL "Personal information" sections (browser combines empty PDF text layer + OCR layer!)
+  for (let s = 0; s < lines.length; s += 1) {
+    if (!/^Personal information$/i.test(lines[s])) continue;
+    const end = lines.findIndex((line, idx) => idx > s && /^(Personal statements|Open accounts|Closed accounts)/i.test(line));
+    const slice = lines.slice(s + 1, end > s ? end : Math.min(lines.length, s + 30));
+    for (let i = 0; i < slice.length; i += 1) {
+      const line = slice[i];
+      // Also known as (may share line with an address)
+      if (/^Also known as$/i.test(line) && slice[i + 1] && !/Year of birth/i.test(slice[i + 1])) {
+        const aka = clean(slice[i + 1].split(/\d/)[0] || '');
+        if (aka.length > 3 && /^[A-Z][A-Z .'-]+$/i.test(aka)) names.push(aka);
+      }
+      // Year of birth
+      if (/Year of birth/i.test(line)) {
+        const yrSame = /Year of birth\s+(\d{4})/i.exec(line);
+        const yrNext = /^(\d{4})$/.exec(slice[i + 1] || '');
+        if (yrSame) dob = yrSame[1];
+        else if (yrNext) dob = yrNext[1];
+      }
+      // Employer on the Name/Addresses/Employers row (e.g. "JANE DOE 100 MAIN ST ACME CORP")
+      if (/\d+\s+[A-Z0-9 .#-]+?(?:AVE|ST|RD|BLVD|DR|LN|CT|WAY|PKWY|CIR|PL)\s+([A-Z][A-Z0-9 '&.-]{2,})$/i.test(line)) {
+        const empMatch = /(?:AVE|ST|RD|BLVD|DR|LN|CT|WAY|PKWY|CIR|PL)\s+([A-Z][A-Z0-9 '&.-]{2,})$/i.exec(line);
+        if (empMatch && !/^(APT|UNIT|STE|NORTH|SOUTH|EAST|WEST|LAS|NV|MO|TX|CA)\b/i.test(empMatch[1])) {
+          employers.push(clean(empMatch[1]));
+        }
+      }
+      // Extract street + city/state/zip across wrapped lines (handling "Year of birth" prefix bleed)
+      const street = /\b(\d{2,6}\s+[A-Z0-9 .#-]+?(?:AVE|ST|RD|BLVD|DR|LN|CT|WAY|PKWY|CIR|PL)(?:\s+(?:APT|UNIT|STE)\s*[A-Z0-9-]+)?)\b/i.exec(line);
+      if (street) {
+        const next1 = (slice[i + 1] || '').replace(/^Year of birth\s*/i, '').trim();
+        const next2 = (slice[i + 2] || '').replace(/^Year of birth\s*/i, '').trim();
+        const combined = clean(`${next1} ${next2}`);
+        const csz = /([A-Z][A-Z ]{2,25},\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?)/.exec(combined);
+        addresses.push(clean(csz ? `${street[1]}, ${csz[1]}` : street[1]));
       }
     }
   }
-  return { names: [...new Set(names.filter(Boolean))], addresses: [...new Set(addresses)] };
+  return {
+    names: [...new Set(names.filter(Boolean))],
+    addresses: [...new Set(addresses)],
+    employers: [...new Set(employers.filter(Boolean))],
+    dob,
+    ssn: null,
+  };
 }
 
 function extractExperianAccounts(lines, reportDate) {
@@ -91,7 +156,8 @@ function extractExperianAccounts(lines, reportDate) {
   }
   const accounts = [];
   for (let s = 0; s < starts.length; s += 1) {
-    const from = Math.max(0, starts[s] - 4);
+    // Strictly start at Account name (never include previous summary/Balance updated lines!)
+    const from = starts[s];
     const to = s + 1 < starts.length ? starts[s + 1] : lines.length;
     const block = lines.slice(from, to);
     const tradeline = tradelineFromExperianBlock(block, reportDate);
@@ -100,91 +166,219 @@ function extractExperianAccounts(lines, reportDate) {
   return accounts;
 }
 
-function grab(block, label) {
-  const line = block.find((item) => new RegExp(`^${label}\\b`, 'i').test(item));
-  if (!line) return '';
-  return clean(line.replace(new RegExp(`^${label}\\s*`, 'i'), ''));
+// Extract value for a label whether it appears in the left column OR the right column of a 2-column OCR line.
+function fieldVal(block, label) {
+  const escaped = label.replace(/[/]/g, '\\/');
+  // Prevent "Balance" from matching "Balance updated", and "Status" from matching "Status updated"
+  const suffixGuard = /^(?:Balance|Status)$/i.test(label) ? '(?!\\s+updated\\b)' : '';
+  const re = new RegExp(`(?:^|\\s)${escaped}${suffixGuard}\\s+(.+)$`, 'i');
+  for (const line of block) {
+    const m = re.exec(line);
+    if (!m) continue;
+    let rest = m[1];
+    // Preserve literal "NO STATUS" when reading Status!
+    if (/^Status$/i.test(label) && /^NO\s+STATUS\b/i.test(rest)) {
+      return 'NO STATUS';
+    }
+    // Trim at the next known column label on the same line (excluding the same label)
+    const otherLabels = EXP_LABELS.filter((l) => l.toLowerCase() !== label.toLowerCase());
+    const otherRe = new RegExp(`\\b(?:${otherLabels.map((l) => l.replace(/[/]/g, '\\/')).join('|')})\\b`, 'i');
+    const nextLabel = otherRe.exec(rest);
+    if (nextLabel && nextLabel.index > 0) rest = rest.slice(0, nextLabel.index);
+    else if (nextLabel && nextLabel.index === 0) return '';
+    return clean(rest);
+  }
+  return '';
+}
+
+function cleanOcrMoney(str) {
+  const fixed = String(str || '').replace(/\bso\b/gi, '$0').replace(/\bS0\b/g, '$0');
+  return takeMoney(fixed);
 }
 
 function tradelineFromExperianBlock(block, reportDate) {
   const text = block.join('\n');
-  const nameLine = grab(block, 'Account name');
-  const creditor = clean(nameLine.replace(/\s+Balance\b.*$/i, '').replace(/\s+\$[\d,]+.*$/, ''));
+  const creditor = clean(fieldVal(block, 'Account name').replace(/\s+\$[\d,]+.*$/, ''));
   if (!creditor || /^Balance$/i.test(creditor)) return null;
-  const accountLine = grab(block, 'Account number');
-  const accountNumber = clean(accountLine.replace(/\s+Balance updated\b.*$/i, '').split(/\s{2,}/)[0]);
-  const originalLine = grab(block, 'Original creditor');
-  const originalCreditor = blankToEmpty(originalLine.replace(/^:\s*/, '').replace(/\s+(Credit limit|Original balance)\b.*$/i, ''));
-  const typeLine = grab(block, 'Account type');
-  const openedLine = grab(block, 'Date opened');
-  const statusLine = grab(block, 'Status');
-  const openClosed = grab(block, 'Open/closed');
-  const terms = grab(block, 'Terms') || ( /Terms/i.test(text) ? grab(block, 'Open/closed').replace(/^Open|^Closed/i, '') : '');
-  const balance = takeMoney(nameLine) ?? takeMoney(block.find((line) => /\$[\d,]+/.test(line) && /CAPITAL|Balance/i.test(line)) || '');
-  const pastDue = takeMoney(grab(block, 'Past due amount') || (statusLine.match(/\$[\d,]+ past due/i) || [])[0] || '');
-  const highBalance = takeMoney(grab(block, 'Highest balance') || grab(block, 'Original balance'));
-  const creditLimit = takeMoney(grab(block, 'Credit limit'));
-  const monthlyPayment = takeMoney(grab(block, 'Monthly payment'));
-  const originalAmount = takeMoney(grab(block, 'Original balance'));
+
+  const accountNumber = clean(fieldVal(block, 'Account number').replace(/\s+/g, ''));
+  const originalCreditor = blankToEmpty(fieldVal(block, 'Original creditor'));
+  const accountType = blankToEmpty(fieldVal(block, 'Account type'));
+  const dateOpened = takeDate(fixOcrDate(fieldVal(block, 'Date opened')));
+  const openClosed = fieldVal(block, 'Open/closed');
+  const statusUpdated = takeDate(fixOcrDate(fieldVal(block, 'Status updated')));
+  const dateReported = takeDate(fixOcrDate(fieldVal(block, 'Balance updated')));
+  const recentPayRaw = fieldVal(block, 'Recent Payment') || fieldVal(block, 'Recent payment');
+  const dateOfLastPayment = takeDate(fixOcrDate((recentPayRaw.match(/as of\s+(.+)$/i) || [])[1] || recentPayRaw));
+
+  let status = fieldVal(block, 'Status');
+  const statusIdx = block.findIndex((line) => /^Status\b/i.test(line) && !/^Status updated\b/i.test(line));
+  if (statusIdx >= 0 && !/^NO STATUS$/i.test(status)) {
+    for (let k = statusIdx + 1; k <= Math.min(block.length - 1, statusIdx + 2); k += 1) {
+      const next = block[k];
+      if (/^(Status updated|Your statement|\$ Payment|Payment history|Contact info)/i.test(next)) break;
+      const leftPart = next.replace(/\s+(?:Responsibility|Your statement|Terms)\b.*$/i, '').trim();
+      if (leftPart && /^(written off|past due|of [A-Z][a-z]{2} \d{4}|\$[\d,]+)/i.test(leftPart)) {
+        status = clean(`${status} ${leftPart}`);
+      }
+    }
+  }
+  status = blankToEmpty(status.replace(/\s+(?:Responsibility|Your statement|Terms)\b.*$/i, ''));
+
+  const balRaw = fieldVal(block, 'Balance');
+  let balance = cleanOcrMoney(balRaw);
+  if (balance == null && (!balRaw || /^[-—_~]$/.test(balRaw))) {
+    if (/closed/i.test(openClosed) && /paid/i.test(status) && !/past due|charged off|collection|no status/i.test(status)) {
+      balance = 0;
+    }
+  }
+
+  const pastDue = cleanOcrMoney(fieldVal(block, 'Past due amount'))
+    ?? cleanOcrMoney((status.match(/\$[\d,]+(?=\s+past due)/i) || [])[0] || '');
+  const highBalance = cleanOcrMoney(fieldVal(block, 'Highest balance'))
+    ?? cleanOcrMoney(fieldVal(block, 'Original balance'));
+  const creditLimit = cleanOcrMoney(fieldVal(block, 'Credit limit'));
+  const monthlyPayment = cleanOcrMoney(fieldVal(block, 'Monthly payment'));
+  const originalAmount = cleanOcrMoney(fieldVal(block, 'Original balance'));
+  const terms = blankToEmpty(fieldVal(block, 'Terms').replace(/^B$/, ''));
+  const responsibility = blankToEmpty(fieldVal(block, 'Responsibility'));
   const removal = (text.match(/on record until\s+([A-Za-z]{3,9}\s+\d{4}|\d{1,2}\/\d{4})/i) || [])[1];
-  const history = parseExperianHistory(block);
-  const commentsIdx = block.findIndex((line) => /^Comments$/i.test(line));
+
+  const isClosed = /closed/i.test(openClosed) || /\bclosed\b/i.test(status);
+  // Experian prints "Status updated" (month precision), NOT "Date closed" — keep them separate!
+  const dateClosed = null;
+  const isCollection = /\bcollection\b|debt buyer/i.test(`${status} ${accountType}`);
+  const isChargeOff = CHARGE_OFF_RE.test(`${status} ${text.slice(0, 600)}`);
+
+  const parsedHist = parseExperianHistory(block, {
+    reportDate,
+    dateOpened,
+    statusUpdated,
+    dateReported,
+    isCollection,
+    isChargeOff,
+  });
+
+  const commentsIdx = block.findIndex((line) => /^(?:[®©\[*•o@]\s*)?Comments$/i.test(line));
   const remarks = commentsIdx >= 0 ? clean(block[commentsIdx + 1] || '') : '';
-  const status = blankToEmpty(statusLine.replace(/\s+Responsibility\b.*$/i, '').replace(/\s+Individual$/i, ''));
+
   return makeTradeline({
     bureau: 'experian',
     reportDate,
     creditor,
-    accountNumber: accountNumber.replace(/\s+Balance updated.*$/i, ''),
-    accountType: blankToEmpty(typeLine.replace(/\s+(Monthly payment|Past due amount|Highest balance|Terms)\b.*$/i, '')),
+    accountNumber,
+    accountType,
     status: status || clean(openClosed),
-    dateOpened: takeDate(openedLine),
-    dateClosed: /closed/i.test(openClosed) ? takeDate(grab(block, 'Status updated')) : null,
-    dateReported: takeDate(accountLine.match(/Balance updated\s+(.+)$/i)?.[1] || ''),
-    dateOfLastPayment: takeDate(grab(block, 'Recent Payment') || grab(block, 'Recent payment')),
-    dateOfLastActivity: takeDate((text.match(/Date of Last Activity[:\s]+([A-Za-z0-9, /]+)/i) || [])[1]),
-    dofd: takeDate((text.match(/first delinquency[:\s]+([A-Za-z0-9, /]+)/i) || [])[1]),
+    dateOpened,
+    dateClosed,
+    statusUpdated,
+    dateReported,
+    dateOfLastPayment,
+    dateOfLastActivity: takeDate(fixOcrDate((text.match(/Date of Last Activity[:\s]+([A-Za-z0-9, /]+)/i) || [])[1])),
+    dofd: takeDate(fixOcrDate((text.match(/first delinquency[:\s]+([A-Za-z0-9, /]+)/i) || [])[1])),
     scheduledRemoval: removal ? iso(removal) : null,
-    balance: balance ?? takeMoney(block[0] || ''),
+    balance,
     pastDue,
     highBalance,
     creditLimit,
     monthlyPayment,
     originalAmount,
-    paymentHistory: history,
+    paymentHistory: parsedHist.history,
+    historyUncertain: parsedHist.uncertain,
     remarks: remarks === '-' ? '' : remarks,
     originalCreditor: originalCreditor === '-' ? '' : originalCreditor,
-    isCollection: /collection|debt buyer/i.test(`${status} ${typeLine} ${text.slice(0, 200)}`),
-    isChargeOff: /charge[\s-]?off|charged off|written off/i.test(`${status} ${text}`),
-    terms: blankToEmpty(terms.replace(/\s+Responsibility\b.*$/i, '')),
+    isCollection,
+    isChargeOff,
+    isClosed,
+    terms,
+    responsibility,
   });
 }
 
-function parseExperianHistory(block) {
+function repairExperianYears(rawRows, meta) {
+  if (!rawRows.length) return [];
+  const reportYear = meta.reportDate ? Number(String(meta.reportDate).slice(0, 4)) : 2026;
+  const maxYear = Math.max(
+    reportYear,
+    meta.dateReported ? Number(String(meta.dateReported).slice(0, 4)) : 0,
+    meta.statusUpdated ? Number(String(meta.statusUpdated).slice(0, 4)) : 0,
+  );
+  const openYear = meta.dateOpened ? Number(String(meta.dateOpened).slice(0, 4)) : 1995;
+
+  let bestTop = null;
+  let bestScore = -1;
+  const minCandidate = Math.max(openYear, maxYear - 15);
+  for (let top = maxYear; top >= minCandidate; top -= 1) {
+    let score = 0;
+    for (let i = 0; i < rawRows.length; i += 1) {
+      const expected = top - i;
+      const obs = rawRows[i].rawYear;
+      if (obs === String(expected)) score += 3;
+      else if (obs.length === 4 && obs.slice(0, 2) === '20' && obs[3] === String(expected)[3]) score += 1.5;
+      else if (obs.length === 3 && String(expected).startsWith(obs.slice(0, 2)) && String(expected).endsWith(obs[2])) score += 1.5;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestTop = top;
+    }
+  }
+  return rawRows.map((row, i) => ({
+    ...row,
+    year: bestTop != null ? String(bestTop - i) : row.rawYear,
+  }));
+}
+
+function mapExperianToken(token, meta) {
+  const t = String(token || '').trim();
+  if (!t) return null;
+  if (/^(?:✓|✔|v|V|7|¥|√)$/.test(t)) return 'OK';
+  if (/^(?:CO|C0|co|c0)$/.test(t)) return 'CO';
+  if (/^(?:30|60|90|120|150|180)$/.test(t)) return t;
+  if (/^(?:C|c)$/.test(t)) return 'CO';
+  if (t === '©' || t === '®') return (meta.isCollection || meta.isChargeOff) ? 'CO' : 'ND';
+  if (/^(?:ND|no|No|NO|wo|WO|CL|cL|as|Bi|p|h|ha|R|-|—|~|\.|\|)$/.test(t)) return 'ND';
+  const norm = normalizeHistoryCode(t, 'experian');
+  if (/^(OK|ND|CO|VS|\d{2,3})$/.test(norm)) return norm;
+  return null;
+}
+
+function parseExperianHistory(block, meta = {}) {
   const headerIndex = block.findIndex((line) => /Jan/.test(line) && /Dec/.test(line) && /Feb/.test(line));
-  if (headerIndex < 0) return [];
-  const history = [];
+  if (headerIndex < 0) return { history: [], uncertain: false };
+  const rawRows = [];
   for (let i = headerIndex + 1; i < block.length; i += 1) {
     const line = block[i];
-    if (/Current \/ Terms met|Contact info|Comments|Account name/i.test(line)) break;
-    const yearFirst = /^(19|20)\d{2}\b/.exec(line);
-    const yearLast = /\b(19|20)\d{2}$/.exec(line);
-    const year = yearFirst?.[0] || yearLast?.[0];
-    if (!year) continue;
-    const tokens = line.replace(year, ' ').trim().split(/\s+/).filter(Boolean);
-    const codes = tokens.map((token) => {
-      if (/^[✓✔vV\.]$/.test(token) || token === '✓') return 'OK';
-      if (/^ND$/i.test(token) || token === '-' || token === '—' || token === '~') return 'ND';
-      return normalizeHistoryCode(token, 'experian');
-    }).filter((code) => /^(OK|ND|CO|VS|\d{2,3})$/.test(code));
+    if (/Current|Curtent|Terms met|Contact info|Comments|Account name|Data Unavailable/i.test(line)) break;
+    const yearFirst = /^((?:19|20)\d{1,2})\b/.exec(line);
+    const yearLast = !yearFirst ? /\b((?:19|20)\d{2})$/.exec(line) : null;
+    const rawYear = yearFirst?.[1] || yearLast?.[1];
+    if (!rawYear) continue;
+    const rest = yearFirst ? line.slice(yearFirst[0].length) : line.slice(0, line.length - yearLast[0].length);
+    const tokens = rest.trim().split(/\s+/).filter(Boolean);
+    const mappedAll = tokens.map((tok) => mapExperianToken(tok, meta));
+    const codes = mappedAll.filter(Boolean);
     if (!codes.length) continue;
-    const startMonth = Math.max(0, 12 - codes.length);
+    const rowUncertain = tokens.length !== 12 || codes.length !== 12;
+    rawRows.push({ rawYear, codes, uncertain: rowUncertain });
+  }
+  const repaired = repairExperianYears(rawRows, meta);
+  const history = [];
+  let anyUncertain = false;
+  for (const row of repaired) {
+    const codes = row.codes.slice(0, 12);
+    if (row.uncertain) anyUncertain = true;
+    const isOpenYear = meta.dateOpened && row.year === String(meta.dateOpened).slice(0, 4);
+    const startMonth = codes.length === 12 ? 0 : (isOpenYear ? Math.max(0, 12 - codes.length) : 0);
     codes.forEach((code, index) => {
-      const month = codes.length === 12 ? index : startMonth + index;
-      if (month >= 0 && month < 12) history.push({ ym: `${year}-${String(month + 1).padStart(2, '0')}`, code });
+      const month = startMonth + index;
+      if (month >= 0 && month < 12) {
+        const entry = { ym: `${row.year}-${String(month + 1).padStart(2, '0')}`, code };
+        if (row.uncertain) entry.uncertain = true;
+        history.push(entry);
+      }
     });
   }
-  return history;
+  return { history, uncertain: anyUncertain };
 }
 
 function extractExperianInquiries(lines, reportDate) {
@@ -205,7 +399,7 @@ function extractExperianInquiries(lines, reportDate) {
       bureau: 'experian',
       reportDate,
       name,
-      date: iso(inquired[1]),
+      date: iso(fixOcrDate(inquired[1])),
       kind: 'hard',
       onRecordUntil: until,
     }));
@@ -216,11 +410,21 @@ function extractExperianInquiries(lines, reportDate) {
 function extractExperianPublicRecords(text) {
   const records = [];
   if (/Bankruptcy/i.test(text)) {
-    records.push({
-      type: 'bankruptcy',
-      filed: iso((text.match(/Filed on\s+([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})/i) || [])[1]),
-      status: /discharged/i.test(text) ? 'discharged' : '',
-    });
+    const chapterMatch = /Chapter\s+(7|11|13)/i.exec(text);
+    const filed = (text.match(/Filed on\s+([A-Za-z]{3,9}\s+\d{1,2},\s*\d{4})/i) || [])[1];
+    const ref = (text.match(/Reference number:\s*\n?\s*([A-Z0-9-]+)/i) || [])[1] || '';
+    const court = (text.match(/Court:\s*\n?\s*([^\n]+)/i) || [])[1] || '';
+    if (filed) {
+      records.push({
+        bureau: 'experian',
+        type: 'bankruptcy',
+        chapter: chapterMatch ? Number(chapterMatch[1]) : null,
+        filed: iso(fixOcrDate(filed)),
+        caseNumber: clean(ref),
+        court: clean(court),
+        status: /discharged/i.test(text) ? 'discharged' : '',
+      });
+    }
   }
   return records;
 }
