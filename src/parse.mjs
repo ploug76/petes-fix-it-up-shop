@@ -62,6 +62,7 @@ export function mergeParsedReports(existing, incoming, mode = 'add') {
     fileName: incoming.fileName || '',
     personal: incoming.personal || { names: [], addresses: [] },
     publicRecords: incoming.publicRecords || [],
+    sourceText: incoming.rawText || '',
   }];
   const reportDates = reports.map((report) => report.reportDate).filter(Boolean).sort();
   return {
@@ -91,9 +92,12 @@ export function emptyBay() {
   };
 }
 
-function mergePersonal(left = { names: [], addresses: [] }, right = { names: [], addresses: [] }) {
+function mergePersonal(left = { names: [], addresses: [], employers: [] }, right = { names: [], addresses: [], employers: [] }) {
   return {
     names: [...new Set([...(left.names || []), ...(right.names || [])])],
     addresses: [...new Set([...(left.addresses || []), ...(right.addresses || [])])],
+    employers: [...new Set([...(left.employers || []), ...(right.employers || [])])],
+    dob: right.dob || left.dob || null,
+    ssn: right.ssn || left.ssn || null,
   };
 }

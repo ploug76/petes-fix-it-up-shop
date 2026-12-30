@@ -1,5 +1,5 @@
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { bureauLetter, packet } from './letters.mjs';
+import { bureauLetter, packet, roundLetter } from './letters.mjs';
 import { scanFile } from './audit.mjs';
 import { emptyBay, mergeParsedReports, parseAnyReport, experianNeedsOcr } from './parse.mjs';
 import { extractPdfDocument } from './pdf-extract.mjs';
@@ -19,6 +19,7 @@ const state = {
   status: '',
   letter: '',
   letterTitle: '',
+  round2Letters: false,
 };
 
 function loadBay() {
@@ -47,7 +48,7 @@ async function readPdf(file) {
     state.status = 'Experian printable pages need on-device OCR. Nothing is uploaded.';
     render();
     const pages = extracted.pages
-      .filter((page) => /Account name|Collection accounts|Open accounts|Closed accounts/i.test(page.rows.map((row) => row.text).join('\n')))
+      .filter((page) => /Personal information|Account name|Collection accounts|Open accounts|Closed accounts|Public records|Bankruptcy/i.test(page.rows.map((row) => row.text).join('\n')))
       .map((page) => page.pageNumber);
     const ocrText = await ocrPdfPages(extracted.doc, pages.length ? pages : extracted.pages.map((page) => page.pageNumber), (message) => {
       state.status = message;
@@ -161,47 +162,70 @@ function intakeView(file) {
 }
 
 function findingsView(scan) {
-  const high = scan.filter((item) => item.confidence !== 'verify');
-  const verify = scan.filter((item) => item.confidence === 'verify');
+  const round1 = scan.filter((item) => item.round === 1);
+  const round2 = scan.filter((item) => item.round === 2);
+  const checklist = scan.filter((item) => item.round !== 1 && item.round !== 2);
   const box = el('<section class="grid"></section>');
-  box.append(el(`<div class="card"><h2>Findings</h2><p>${high.length} high-confidence flags. ${verify.length} verify-with-your-records items. Every flag quotes the parsed fields.</p></div>`));
-  for (const item of high) box.append(findingCard(item, 'high'));
-  if (verify.length) box.append(el('<h2>Verify with your records</h2>'));
-  for (const item of verify) box.append(findingCard(item, 'verify'));
+  box.append(el(`<div class="card"><h2>Findings</h2><p>Round 1 (Dispute now): ${round1.length}. Round 2 (Later, weaker — after Round 1): ${round2.length}. Each round is ranked strongest first. Every flag quotes the parsed fields.</p></div>`));
+  box.append(el(`<h2>Round 1 — Dispute now</h2>`));
+  if (!round1.length) box.append(el('<p class="muted">No Round 1 items.</p>'));
+  for (const item of round1) box.append(findingCard(item, 'high'));
+  box.append(el(`<h2>Round 2 — Later, weaker (after Round 1)</h2><p class="muted">Verification requests to use after the Round 1 disputes are handled.</p>`));
+  if (!round2.length) box.append(el('<p class="muted">No Round 2 items.</p>'));
+  for (const item of round2) box.append(findingCard(item, 'verify'));
+  if (checklist.length) box.append(el('<h2>Confirm for yourself</h2>'));
+  for (const item of checklist) box.append(findingCard(item, 'verify'));
   if (!scan.length) box.append(el('<p class="muted">No contradictions in the bay yet.</p>'));
   return box;
 }
 
 function findingCard(item, kind) {
-  return el(`<article class="card finding ${kind}"><h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(item.plain)}</p><p class="small muted">${escapeHtml(item.facts || '')}</p><p class="small">${escapeHtml(item.law || '')}</p></article>`);
+  const rank = item.rankInRound ? `<p class="small"><strong>#${item.rankInRound} in Round ${item.round}</strong></p>` : '';
+  const reason = item.reason ? `<p class="small">Why: ${escapeHtml(item.reason)}</p>` : '';
+  const evidence = item.evidence ? `<p class="small">Evidence: ${escapeHtml(item.evidence)}</p>` : '';
+  const demand = item.demand ? `<p class="small">Request: ${escapeHtml(item.demand)}</p>` : '';
+  return el(`<article class="card finding ${kind}">${rank}<h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(item.plain)}</p>${reason}${evidence}${demand}<p class="small muted">${escapeHtml(item.facts || '')}</p><p class="small">${escapeHtml(item.law || '')}</p></article>`);
 }
 
 function lettersView(file, scan) {
   const box = el('<section class="grid"></section>');
-  const mail = scan.filter((item) => item.mail && item.confidence !== 'verify');
-  box.append(el(`<div class="card"><p>Letters quote only high-confidence contradictions. Holds and verify-first items stay out.</p><div class="row" id="letter-actions"></div></div>`));
+  const round1 = scan.filter((item) => item.round === 1);
+  const round2 = scan.filter((item) => item.round === 2);
+  box.append(el(`<div class="card"><p>Round 1 letters list the ${round1.length} Round 1 item(s). Round 2 letters (${round2.length} verification item(s)) are written only if you choose Round 2.</p><div class="row" id="letter-actions"></div><div class="row" id="round2-actions"></div></div>`));
   const actions = box.querySelector('#letter-actions');
+  const today = () => new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
   for (const bureau of ['equifax', 'experian', 'transunion']) {
-    const button = el(`<button type="button">${bureau} letter</button>`);
+    const button = el(`<button type="button">Round 1 ${bureau} letter</button>`);
     button.onclick = () => {
-      state.letter = bureauLetter(file, bureau, scan, file.tradelines, new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }));
-      state.letterTitle = `${bureau} dispute`;
+      state.letter = roundLetter(file, bureau, scan, 1, today());
+      state.letterTitle = `Round 1 ${bureau} dispute`;
       render();
     };
     actions.append(button);
   }
-  const packetBtn = el('<button type="button" class="line">Write the packet</button>');
-  packetBtn.onclick = () => {
-    state.letter = packet(file, scan, new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }));
-    state.letterTitle = 'packet';
+  const r2 = box.querySelector('#round2-actions');
+  const toggle = el(`<button type="button" class="line">${state.round2Letters ? 'Hide Round 2 letters' : 'Choose Round 2 (after Round 1)'}</button>`);
+  toggle.onclick = () => {
+    state.round2Letters = !state.round2Letters;
     render();
   };
-  actions.append(packetBtn);
+  r2.append(toggle);
+  if (state.round2Letters) {
+    for (const bureau of ['equifax', 'experian', 'transunion']) {
+      const button = el(`<button type="button">Round 2 ${bureau} letter</button>`);
+      button.onclick = () => {
+        state.letter = roundLetter(file, bureau, scan, 2, today());
+        state.letterTitle = `Round 2 ${bureau} verification`;
+        render();
+      };
+      r2.append(button);
+    }
+  }
   if (state.letter) {
     const sheet = el(`<article class="card" id="letter-sheet">${escapeHtml(state.letter)}</article>`);
     box.append(sheet);
   }
-  if (!mail.length) box.append(el('<p class="muted">No mailable high-confidence points yet.</p>'));
+  if (!round1.length) box.append(el('<p class="muted">No Round 1 items yet.</p>'));
   return box;
 }
 
